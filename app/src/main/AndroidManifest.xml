@@ -30,9 +30,8 @@
         <activity
             android:name=".PermissionBridgeActivity"
             android:exported="false"
-            android:screenOrientation="portrait"
-            android:noHistory="true"
             android:excludeFromRecents="true"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|uiMode"
             android:theme="@style/Theme.Transparent" />
 
         <service

@@ -5,11 +5,12 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
-import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.Image
 import android.media.ImageReader
@@ -21,426 +22,640 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.Gravity
 import android.view.WindowManager
 import android.widget.Toast
-import androidx.core.app.ServiceCompat
+import java.util.concurrent.atomic.AtomicBoolean
 
+/**
+ * 前台服务：控制栏 + 截图授权 + 识别循环 + 点击。
+ * 创建逻辑按连点器简化：onCreate 直接建通知、前台化、加悬浮窗。
+ */
 class CaptureService : Service() {
+
     companion object {
-        const val ACTION_TOGGLE = "com.forge.assist.TOGGLE"
-        const val ACTION_STOP = "com.forge.assist.STOP"
+        private const val TAG = "CaptureService"
         const val ACTION_ACTIVATE = "com.forge.assist.ACTIVATE"
         const val ACTION_PERMISSION_DENIED = "com.forge.assist.PERMISSION_DENIED"
+        const val ACTION_STOP = "com.forge.assist.STOP"
+        const val ACTION_TOGGLE = "com.forge.assist.TOGGLE"
+        const val ACTION_TOGGLE_DRAW = "com.forge.assist.TOGGLE_DRAW"
+        const val ACTION_SELF_CHECK = "com.forge.assist.SELF_CHECK"
         const val CHANNEL_ID = "forge_assist"
         const val NOTI_ID = 1001
+        const val OVERLAY_ALPHA = 0.79f
+        const val FLAG_SECURE_VALUE = 0x00002000
+
         @Volatile var instance: CaptureService? = null
         @Volatile var pendingProjection: MediaProjection? = null
-        @Volatile var pendingRc = -1
+        @Volatile var pendingRc: Int = -1
         @Volatile var pendingData: Intent? = null
+        @Volatile var drawEnabled = false
+        @Volatile var EXCLUDE_FROM_CAPTURE = false
     }
 
-    private var projection: MediaProjection? = null
-    private var imageReader: ImageReader? = null
-    private var virtualDisplay: VirtualDisplay? = null
-    private var detector = ForgeDetector()
-
-    private var captureThread: HandlerThread? = null
-    private var captureHandler: Handler? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val captureThread = HandlerThread("forge-capture")
+    private lateinit var captureHandler: Handler
 
-    private lateinit var wm: WindowManager
+    private var wm: WindowManager? = null
+    private var panel: ControlPanel? = null
+    private var panelParams: WindowManager.LayoutParams? = null
     private var serviceDraw: DrawOverlay? = null
     private var serviceDrawParams: WindowManager.LayoutParams? = null
-    private var ballView: BallView? = null
-    private var ballParams: WindowManager.LayoutParams? = null
+
+    @Volatile var running = false
+        private set
+    private val inFlight = AtomicBoolean(false)
+    private var detector = ForgeDetector()
+    private val source = ArraySource()
+    private var rgbaBuf: IntArray? = null
+
+    private var projection: MediaProjection? = null
+    private var mpCallback: MediaProjection.Callback? = null
+    private var imageReader: ImageReader? = null
+    private var virtualDisplay: VirtualDisplay? = null
 
     private var screenW = 0
     private var screenH = 0
+    private var densityDpi = 1
     private var scaleX = 1f
     private var scaleY = 1f
 
-    @Volatile var running = false
-    private var inFlight = false
-    private var permissionPending = false
+    private var fgStarted = false
     private var fgType = 0
+    private var permissionPending = false
+    private var permissionTimeout: Runnable? = null
+    private var statusText = "未开始"
+    private var lastFrameStatusAt = 0L
+    private var lastFrameStatus = ""
+    private var unlockSince = 0L
+    private var unlockAlarmSent = false
+    private var blackAlarmSent = false
+    private var sampledTotal = 0L
+    private var sampledNonBlack = 0L
+    private var configReceiver: BroadcastReceiver? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        captureThread.start()
+        captureHandler = Handler(captureThread.looper)
+        instance = this
         createChannel()
+        ensureControlForeground()
+        addPanel()
+        registerConfigReceiver()
+        updateNotification()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        instance = this
+        ensureControlForeground()
         when (intent?.action) {
+            ACTION_TOGGLE -> toggleEngine()
+            ACTION_STOP -> shutdownAll("已停止")
+            ACTION_TOGGLE_DRAW -> toggleDraw()
+            ACTION_SELF_CHECK -> selfCheck()
+            ACTION_PERMISSION_DENIED -> onCaptureDenied()
             ACTION_ACTIVATE -> {
-                ensureForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-                if (ballView == null) addBallOnly()
+                addPanel()
                 val p = pendingProjection
                 val rc = pendingRc
                 val data = pendingData
                 if (p != null) {
-                    activateWithProjection(p)
+                    pendingProjection = null; pendingRc = -1; pendingData = null
+                    activateProjection(p)
                 } else if (rc != -1 && data != null) {
-                    activateProjection(rc, data)
+                    pendingRc = -1; pendingData = null
+                    onCaptureConsent(rc, data)
                 }
-                return START_STICKY
             }
-            ACTION_PERMISSION_DENIED -> {
-                permissionPending = false
-                return START_STICKY
-            }
-            ACTION_TOGGLE -> {
-                ensureForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-                toggleRunning()
-                return START_STICKY
-            }
-            ACTION_STOP -> { stopSelf(); return START_NOT_STICKY }
+            else -> { addPanel(); updatePanel() }
         }
-
-        ensureForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        addBallOnly()
         return START_STICKY
-    }
-
-    private fun ensureForeground(type: Int) {
-        if (fgType == type) return
-        try {
-            ServiceCompat.startForeground(this, NOTI_ID, buildNotification(), type)
-            fgType = type
-        } catch (e: Exception) {
-            fgType = 0
-        }
-    }
-
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    private fun createChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(CHANNEL_ID, "锻造助手", NotificationManager.IMPORTANCE_LOW)
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.createNotificationChannel(ch)
-        }
-    }
-
-    private fun buildNotification(): Notification {
-        val flag = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        val piToggle = PendingIntent.getService(
-            this, 1, Intent(this, CaptureService::class.java).setAction(ACTION_TOGGLE), flag
-        )
-        val piStop = PendingIntent.getService(
-            this, 2, Intent(this, CaptureService::class.java).setAction(ACTION_STOP), flag
-        )
-        val b = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-        }
-        return b
-            .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("锻造助手")
-            .setContentText(if (running) "运行中 - 点击悬浮球暂停" else "已暂停 - 点击悬浮球开始")
-            .setOngoing(true)
-            .addAction(0, if (running) "暂停" else "继续", piToggle)
-            .addAction(0, "停止", piStop)
-            .build()
-    }
-
-    private fun updateNotification() {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTI_ID, buildNotification())
-    }
-
-    fun toggleRunning() {
-        if (running) pauseEngine() else startEngine()
-    }
-
-    private fun startEngine() {
-        if (running) return
-        if (projection == null) {
-            requestCapturePermission()
-            return
-        }
-        running = true
-        mainHandler.post {
-            ballView?.running = true
-            ballView?.invalidate()
-        }
-        try {
-            detector = ForgeDetector()
-            if (TapService.instance != null) {
-                TapService.instance?.showDraw(scaleX, scaleY)
-            } else {
-                addServiceDrawOverlay()
-            }
-            startCapture()
-            updateNotification()
-            Toast.makeText(this, "已启动", Toast.LENGTH_SHORT).show()
-        } catch (e: Exception) {
-            running = false
-            stopCapture()
-            mainHandler.post {
-                ballView?.running = false
-                ballView?.invalidate()
-                removeDrawOverlayNow()
-            }
-            updateNotification()
-            Toast.makeText(this, "启动失败: ${e.message}", Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private fun requestCapturePermission() {
-        if (permissionPending) return
-        permissionPending = true
-        val i = Intent(this, PermissionBridgeActivity::class.java)
-        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        try {
-            startActivity(i)
-        } catch (e: Exception) {
-            permissionPending = false
-            Toast.makeText(this, "无法请求截图权限，请打开应用重试", Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private fun activateProjection(rc: Int, data: Intent) {
-        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val p = try { mpm.getMediaProjection(rc, data) } catch (e: Exception) { null }
-        if (p == null) {
-            permissionPending = false
-            Toast.makeText(this, "截图授权失败", Toast.LENGTH_LONG).show()
-            return
-        }
-        activateWithProjection(p)
-    }
-
-    fun activateWithProjection(p: MediaProjection) {
-        permissionPending = false
-        pendingProjection = null
-        pendingRc = -1
-        pendingData = null
-        if (running) return
-        projection = p
-        ensureForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
-        if (ballView == null) addBallOnly()
-        startEngine()
-    }
-
-    private fun pauseEngine() {
-        if (!running) return
-        running = false
-        stopCapture()
-        try { projection?.stop() } catch (e: Exception) {}
-        projection = null
-        mainHandler.post {
-            ballView?.running = false
-            ballView?.invalidate()
-            removeDrawOverlayNow()
-        }
-        ensureForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        updateNotification()
-        Toast.makeText(this, "已暂停，触控已恢复", Toast.LENGTH_SHORT).show()
-    }
-
-    @Suppress("DEPRECATION")
-    private fun addBallOnly() {
-        if (ballView != null) return
-        wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        val metrics = DisplayMetrics()
-        wm.defaultDisplay.getRealMetrics(metrics)
-        screenW = metrics.widthPixels
-        screenH = metrics.heightPixels
-        var cw = screenW / 2
-        var ch = screenH / 2
-        cw -= cw % 2
-        ch -= ch % 2
-        scaleX = screenW.toFloat() / cw
-        scaleY = screenH.toFloat() / ch
-
-        ballView = BallView(this, onToggle = { toggleRunning() }, onMove = { dx, dy -> moveBall(dx, dy) })
-        ballParams = WindowManager.LayoutParams(
-            150, 150,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = screenW - 240
-            y = screenH / 3
-        }
-        wm.addView(ballView, ballParams)
-    }
-
-    @Suppress("DEPRECATION")
-    private fun addServiceDrawOverlay() {
-        if (serviceDraw != null) return
-        serviceDraw = DrawOverlay(this)
-        serviceDraw?.imgScaleX = scaleX
-        serviceDraw?.imgScaleY = scaleY
-        serviceDrawParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            alpha = 0.79f
-        }
-        wm.addView(serviceDraw, serviceDrawParams)
-    }
-
-    private fun removeDrawOverlayNow() {
-        TapService.instance?.hideDraw()
-        serviceDraw?.let { try { wm.removeViewImmediate(it) } catch (e: Exception) {} }
-        serviceDraw = null
-        serviceDrawParams = null
-    }
-
-    private fun moveBall(dx: Float, dy: Float) {
-        val p = ballParams ?: return
-        p.x += dx.toInt()
-        p.y += dy.toInt()
-        try { wm.updateViewLayout(ballView, p) } catch (e: Exception) {}
-    }
-
-    @Suppress("DEPRECATION")
-    private fun startCapture() {
-        val metrics = DisplayMetrics()
-        wm.defaultDisplay.getRealMetrics(metrics)
-        var cw = screenW / 2
-        var ch = screenH / 2
-        cw -= cw % 2
-        ch -= ch % 2
-        scaleX = screenW.toFloat() / cw
-        scaleY = screenH.toFloat() / ch
-
-        captureThread = HandlerThread("forge-capture").apply { start() }
-        captureHandler = Handler(captureThread!!.looper)
-
-        imageReader = ImageReader.newInstance(cw, ch, PixelFormat.RGBA_8888, 3)
-        imageReader?.setOnImageAvailableListener({ reader -> processImage(reader) }, captureHandler)
-
-        virtualDisplay = projection?.createVirtualDisplay(
-            "forge-capture",
-            cw, ch, metrics.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader!!.surface, null, captureHandler
-        )
-    }
-
-    private fun stopCapture() {
-        inFlight = false
-        imageReader?.setOnImageAvailableListener(null, null)
-        virtualDisplay?.release()
-        virtualDisplay = null
-        imageReader?.close()
-        imageReader = null
-        captureHandler?.removeCallbacksAndMessages(null)
-        captureThread?.quitSafely()
-        captureThread = null
-        captureHandler = null
-    }
-
-    private fun processImage(reader: ImageReader) {
-        if (!running) return
-        val img: Image = reader.acquireLatestImage() ?: return
-        try {
-            if (!running) return
-            val w = img.width
-            val h = img.height
-            val pixels = extractRgba(img, w, h)
-            val src = object : ForgeDetector.PixelSource {
-                override fun width() = w
-                override fun height() = h
-                override fun rgb(x: Int, y: Int) = pixels[y * w + x] and 0x00FFFFFF
-            }
-            val r = detector.update(src, SystemClock.elapsedRealtime())
-            mainHandler.post {
-                if (running) {
-                    TapService.instance?.updateDraw(r)
-                    serviceDraw?.let { it.result = r; it.invalidate() }
-                }
-            }
-            if (running && r.tap) requestTap(r)
-        } catch (e: Exception) {
-        } finally {
-            img.close()
-        }
-    }
-
-    private fun extractRgba(img: Image, w: Int, h: Int): IntArray {
-        val out = IntArray(w * h)
-        val plane = img.planes[0]
-        val buf = plane.buffer
-        val rowStride = plane.rowStride
-        val pxStride = plane.pixelStride
-        buf.rewind()
-        if (pxStride == 4) {
-            var idx = 0
-            for (y in 0 until h) {
-                buf.position(y * rowStride)
-                for (x in 0 until w) {
-                    val r = buf.get().toInt() and 0xFF
-                    val g = buf.get().toInt() and 0xFF
-                    val b = buf.get().toInt() and 0xFF
-                    buf.get()
-                    out[idx++] = 0xFF000000.toInt() or (r shl 16) or (g shl 8) or b
-                }
-            }
-        } else {
-            for (y in 0 until h) {
-                for (x in 0 until w) {
-                    val p = y * rowStride + x * pxStride
-                    buf.position(p)
-                    val r = buf.get().toInt() and 0xFF
-                    val g = buf.get().toInt() and 0xFF
-                    val b = buf.get().toInt() and 0xFF
-                    out[y * w + x] = 0xFF000000.toInt() or (r shl 16) or (g shl 8) or b
-                }
-            }
-        }
-        return out
-    }
-
-    private fun requestTap(r: ForgeDetector.FrameResult) {
-        if (!running || inFlight) return
-        inFlight = true
-        val x = r.tapX * scaleX
-        val y = r.tapY * scaleY
-        val expiry = Runnable { inFlight = false }
-        captureHandler?.postDelayed(expiry, 120)
-        mainHandler.post {
-            val svc = TapService.instance
-            if (svc == null || !running) {
-                inFlight = false
-            } else {
-                svc.tap(x, y) { _ ->
-                    captureHandler?.removeCallbacks(expiry)
-                    inFlight = false
-                }
-            }
-        }
     }
 
     override fun onDestroy() {
         instance = null
         running = false
-        permissionPending = false
-        stopCapture()
+        inFlight.set(false)
+        clearPending()
+        unregisterConfigReceiver()
+        mainHandler.removeCallbacksAndMessages(null)
         removeDrawOverlayNow()
-        ballView?.let { try { wm.removeView(it) } catch (e: Exception) {} }
-        ballView = null
-        try { projection?.stop() } catch (e: Exception) {}
-        projection = null
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-        fgType = 0
+        removePanel()
+        captureHandler.post { releaseCapture() }
+        releaseProjection()
+        try { captureThread.quitSafely() } catch (_: Throwable) {}
+        try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Throwable) {}
+        fgStarted = false; fgType = 0
         super.onDestroy()
+    }
+
+    // ================= 前台服务 =================
+
+    private fun ensureControlForeground() {
+        val type = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
+        ensureForeground(type)
+    }
+
+    private fun ensureProjectionForeground() {
+        val type = if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0
+        ensureForeground(type)
+    }
+
+    private fun ensureForeground(type: Int) {
+        if (fgStarted && fgType == type) return
+        try {
+            if (Build.VERSION.SDK_INT >= 29) startForeground(NOTI_ID, buildNotification(), type)
+            else startForeground(NOTI_ID, buildNotification())
+            fgStarted = true; fgType = type
+        } catch (t: Throwable) {
+            Log.w(TAG, "startForeground failed type=$type", t)
+            try { startForeground(NOTI_ID, buildNotification()); fgStarted = true; fgType = 0 } catch (_: Throwable) {}
+        }
+    }
+
+    private fun createChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(NotificationChannel(CHANNEL_ID, "锻造助手", NotificationManager.IMPORTANCE_LOW))
+        }
+    }
+
+    private fun buildNotification(): Notification {
+        val pi = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val toggle = PendingIntent.getService(this, 1, Intent(this, CaptureService::class.java).setAction(ACTION_TOGGLE), pi)
+        val stop = PendingIntent.getService(this, 2, Intent(this, CaptureService::class.java).setAction(ACTION_STOP), pi)
+        val content = PendingIntent.getActivity(this, 3, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), pi)
+        val b = Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat)
+            .setContentTitle("锻造助手")
+            .setContentText(statusText)
+            .setContentIntent(content)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .addAction(0, if (running) "暂停" else "开始", toggle)
+            .addAction(0, "停止", stop)
+        if (permissionPending) {
+            val auth = PendingIntent.getActivity(this, 4, Intent(this, PermissionBridgeActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP), pi)
+            b.addAction(0, "去授权", auth)
+        }
+        return b.build()
+    }
+
+    private fun updateNotification() {
+        try {
+            val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTI_ID, buildNotification())
+        } catch (_: Throwable) {}
+    }
+
+    // ================= 控制栏 =================
+
+    private fun addPanel() {
+        if (panel != null) return
+        try {
+            val w = wm ?: (getSystemService(WINDOW_SERVICE) as WindowManager).also { wm = it }
+            refreshMetrics()
+            val p = ControlPanel(this, onToggle = { toggleEngine() }, onClose = { shutdownAll("已关闭") })
+            val lp = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                PixelFormat.TRANSLUCENT
+            )
+            lp.gravity = Gravity.TOP or Gravity.START
+            lp.x = dp(12)
+            lp.y = dp(100)
+            w.addView(p, lp)
+            panel = p; panelParams = lp
+            updatePanel()
+        } catch (t: Throwable) {
+            Log.e(TAG, "addPanel failed", t)
+            setStatus("控制栏创建失败：" + (t.message ?: ""), true)
+            toast("控制栏创建失败：" + (t.message ?: ""))
+        }
+    }
+
+    private fun removePanel() {
+        val v = panel ?: return
+        panel = null; panelParams = null
+        try { wm?.removeViewImmediate(v) } catch (_: Throwable) {}
+    }
+
+    private fun updatePanel() {
+        panel?.setRunning(running)
+        panel?.setStatus(statusText)
+    }
+
+    private fun setStatus(msg: String, error: Boolean = false) {
+        if (Looper.myLooper() != Looper.getMainLooper()) { mainHandler.post { setStatus(msg, error) }; return }
+        statusText = msg
+        panel?.setStatus(msg, error)
+        updateNotification()
+    }
+
+    // ================= 启停 =================
+
+    private fun toggleEngine() {
+        if (running) pauseEngine() else startEngine()
+    }
+
+    private fun startEngine() {
+        if (running) return
+        if (TapService.instance == null) {
+            setStatus("无障碍未连接，无法自动点击", true)
+            toast("请先开启无障碍服务")
+            openAccessibilitySettings()
+            return
+        }
+        val p = projection
+        if (p == null) { requestCapturePermission(); return }
+        ensureProjectionForeground()
+        running = true
+        updatePanel()
+        setStatus("启动中…")
+        captureHandler.post { doStartCapture(p) }
+    }
+
+    private fun pauseEngine() {
+        if (!running) return
+        running = false
+        inFlight.set(false)
+        captureHandler.post { releaseCapture() }
+        removeDrawOverlayNow()
+        setStatus("已暂停（点开始继续）")
+        updatePanel()
+    }
+
+    private fun shutdownAll(reason: String) {
+        running = false
+        inFlight.set(false)
+        clearPending()
+        captureHandler.post { releaseCapture() }
+        mainHandler.post {
+            removeDrawOverlayNow()
+            releaseProjection()
+            removePanel()
+            try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Throwable) {}
+            fgStarted = false; fgType = 0
+            if (instance === this) instance = null
+            toast(reason)
+            stopSelf()
+        }
+    }
+
+    fun onTapServiceGone() {
+        if (!running) return
+        pauseEngine()
+        setStatus("无障碍服务已断开", true)
+    }
+
+    // ================= 截图授权 =================
+
+    private fun requestCapturePermission() {
+        if (permissionPending) { launchBridge(); return }
+        permissionPending = true
+        setStatus("等待录屏授权…")
+        updateNotification()
+        val timeout = Runnable {
+            if (permissionPending) { clearPending(); setStatus("录屏授权超时，请重试", true) }
+        }
+        permissionTimeout = timeout
+        mainHandler.postDelayed(timeout, 30_000)
+        launchBridge()
+    }
+
+    private fun launchBridge() {
+        try {
+            startActivity(Intent(this, PermissionBridgeActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS))
+        } catch (t: Throwable) {
+            clearPending()
+            setStatus("无法打开授权页：" + (t.message ?: ""), true)
+            toast("请从通知栏点“去授权”")
+        }
+    }
+
+    fun onCaptureConsent(resultCode: Int, data: Intent) {
+        mainHandler.post {
+            clearPending()
+            ensureProjectionForeground()
+            val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val p = try { mpm.getMediaProjection(resultCode, data) } catch (t: Throwable) { Log.e(TAG, "getMediaProjection", t); null }
+            if (p == null) {
+                ensureControlForeground()
+                setStatus("截图授权失败，请重试", true)
+                toast("截图授权失败：请再点一次开始")
+                return@post
+            }
+            activateProjection(p)
+        }
+    }
+
+    fun onCaptureDenied() {
+        clearPending()
+        ensureControlForeground()
+        setStatus("未授权截图")
+        toast("未授权截图")
+    }
+
+    fun activateProjection(p: MediaProjection) {
+        if (running) { try { p.stop() } catch (_: Throwable) {} ; return }
+        releaseProjection()
+        projection = p
+        registerProjectionCallback(p)
+        ensureProjectionForeground()
+        addPanel()
+        startEngine()
+    }
+
+    private fun registerProjectionCallback(p: MediaProjection) {
+        if (mpCallback != null) return
+        val cb = object : MediaProjection.Callback() {
+            override fun onStop() { mainHandler.post { onProjectionStopped(p) } }
+        }
+        p.registerCallback(cb, mainHandler)
+        mpCallback = cb
+    }
+
+    private fun onProjectionStopped(p: MediaProjection) {
+        if (projection !== p) return
+        running = false
+        inFlight.set(false)
+        captureHandler.post { releaseCapture() }
+        removeDrawOverlayNow()
+        releaseProjection()
+        ensureControlForeground()
+        setStatus("截图权限被系统收回，请重新开始", true)
+        toast("截图被系统停止，请重新点开始")
+        updatePanel()
+    }
+
+    private fun releaseProjection() {
+        val p = projection ?: return
+        projection = null
+        try { mpCallback?.let { p.unregisterCallback(it) } } catch (_: Throwable) {}
+        mpCallback = null
+        try { p.stop() } catch (_: Throwable) {}
+    }
+
+    private fun clearPending() {
+        permissionPending = false
+        permissionTimeout?.let { mainHandler.removeCallbacks(it) }
+        permissionTimeout = null
+    }
+
+    // ================= 截图与识别 =================
+
+    private fun doStartCapture(p: MediaProjection) {
+        try {
+            if (!running || projection !== p) return
+            refreshMetrics()
+            val cw = (screenW / 2).let { it - (it % 2) }.coerceAtLeast(2)
+            val ch = (screenH / 2).let { it - (it % 2) }.coerceAtLeast(2)
+            scaleX = screenW.toFloat() / cw
+            scaleY = screenH.toFloat() / ch
+            releaseCapture()
+            val reader = ImageReader.newInstance(cw, ch, PixelFormat.RGBA_8888, 3)
+            reader.setOnImageAvailableListener({ r -> processImage(r) }, captureHandler)
+            imageReader = reader
+            virtualDisplay = p.createVirtualDisplay("forge-capture", cw, ch, densityDpi.coerceAtLeast(1), 16, reader.surface, null, captureHandler)
+            mainHandler.post {
+                if (running) {
+                    applyDrawVisibility()
+                    setStatus("识别中…")
+                    updatePanel()
+                }
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "start capture failed", t)
+            running = false
+            releaseCapture()
+            mainHandler.post { removeDrawOverlayNow(); setStatus("启动失败：" + (t.message ?: ""), true); updatePanel() }
+        }
+    }
+
+    private fun releaseCapture() {
+        try { imageReader?.setOnImageAvailableListener(null, null) } catch (_: Throwable) {}
+        try { virtualDisplay?.release() } catch (_: Throwable) {}
+        virtualDisplay = null
+        try { imageReader?.close() } catch (_: Throwable) {}
+        imageReader = null
+    }
+
+    private fun processImage(reader: ImageReader) {
+        if (!running) return
+        val img = try { reader.acquireLatestImage() } catch (_: Throwable) { null } ?: return
+        try {
+            if (!running) return
+            val w = img.width; val h = img.height
+            val px = extractRgba(img, w, h) ?: return
+            source.w = w; source.h = h; source.pixels = px
+            val r = detector.update(source, SystemClock.elapsedRealtime())
+            mainHandler.post {
+                if (running) { showResult(r); maybeUpdateFrameStatus(r) }
+            }
+            if (running && r.tap) requestTap(r)
+        } catch (t: Throwable) {
+            Log.w(TAG, "processImage failed", t)
+        } finally {
+            try { img.close() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun maybeUpdateFrameStatus(r: ForgeDetector.FrameResult) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastFrameStatusAt < 800L) return
+        lastFrameStatusAt = now
+        val msg = if (r.calibrated) "识别中 · 已锁定" else "识别中 · 未锁定（${r.reason.ifBlank { "not-calibrated" }}）"
+        if (msg != lastFrameStatus) { lastFrameStatus = msg; statusText = msg; panel?.setStatus(msg) }
+        if (!r.calibrated) {
+            if (unlockSince == 0L) unlockSince = now
+            else if (now - unlockSince > 6000L && !unlockAlarmSent) { unlockAlarmSent = true; setStatus("运行中但未识别到锻造条", true) }
+        } else { unlockSince = 0L; unlockAlarmSent = false }
+    }
+
+    private fun requestTap(r: ForgeDetector.FrameResult) {
+        if (!running) return
+        if (!inFlight.compareAndSet(false, true)) return
+        val x = r.tapX * scaleX
+        val y = r.tapY * scaleY
+        val expiry = Runnable { inFlight.set(false) }
+        mainHandler.postDelayed(expiry, 160)
+        mainHandler.post {
+            val svc = TapService.instance
+            if (svc == null || !running) { mainHandler.removeCallbacks(expiry); inFlight.set(false); return@post }
+            svc.tap(x, y) { mainHandler.removeCallbacks(expiry); inFlight.set(false) }
+        }
+    }
+
+    private fun extractRgba(img: Image, w: Int, h: Int): IntArray? {
+        if (w <= 0 || h <= 0) return null
+        val need = w * h
+        val out = rgbaBuf?.takeIf { it.size == need } ?: IntArray(need).also { rgbaBuf = it }
+        return try {
+            val plane = img.planes[0]
+            val buf = plane.buffer
+            val rowStride = plane.rowStride
+            val pxStride = plane.pixelStride
+            val limit = buf.limit()
+            val alpha = 0xFF shl 24
+            var sampled = 0L; var nonBlack = 0L
+            outer@ for (y in 0 until h) {
+                val rowStart = y * rowStride
+                if (pxStride == 4) {
+                    if (rowStart + w * 4 > limit) break@outer
+                    buf.position(rowStart)
+                    var idx = y * w
+                    for (x in 0 until w) {
+                        val p = buf.int
+                        val rr = (p ushr 24) and 0xFF
+                        val gg = (p ushr 16) and 0xFF
+                        val bb = (p ushr 8) and 0xFF
+                        if ((idx and 63) == 0) { sampled++; if ((rr or gg or bb) != 0) nonBlack++ }
+                        out[idx++] = alpha or (rr shl 16) or (gg shl 8) or bb
+                    }
+                } else {
+                    for (x in 0 until w) {
+                        val pos = rowStart + x * pxStride
+                        if (pos + 3 > limit) break@outer
+                        val rr = buf.get(pos).toInt() and 0xFF
+                        val gg = buf.get(pos + 1).toInt() and 0xFF
+                        val bb = buf.get(pos + 2).toInt() and 0xFF
+                        val idx = y * w + x
+                        if ((idx and 63) == 0) { sampled++; if ((rr or gg or bb) != 0) nonBlack++ }
+                        out[idx] = alpha or (rr shl 16) or (gg shl 8) or bb
+                    }
+                }
+            }
+            sampledTotal += sampled; sampledNonBlack += nonBlack
+            if (sampledTotal > 1200) {
+                val pct = if (sampledTotal == 0L) 100 else sampledNonBlack * 100 / sampledTotal
+                sampledTotal = 0; sampledNonBlack = 0
+                if (pct <= 1 && !blackAlarmSent) { blackAlarmSent = true; mainHandler.post { setStatus("画面几乎全黑：可能禁止录屏", true) } }
+            }
+            out
+        } catch (t: Throwable) { Log.w(TAG, "extractRgba failed", t); null }
+    }
+
+    private class ArraySource : ForgeDetector.PixelSource {
+        var w = 0; var h = 0; var pixels: IntArray = IntArray(0)
+        override fun width(): Int = w
+        override fun height(): Int = h
+        override fun rgb(x: Int, y: Int): Int {
+            if (w <= 0 || h <= 0) return 0
+            val cx = if (x < 0) 0 else if (x >= w) w - 1 else x
+            val cy = if (y < 0) 0 else if (y >= h) h - 1 else y
+            return pixels[w * cy + cx] and 0xFFFFFF
+        }
+    }
+
+    // ================= 绘制层 =================
+
+    private fun toggleDraw() {
+        drawEnabled = !drawEnabled
+        applyDrawVisibility()
+        updatePanel()
+        toast(if (drawEnabled) "已开启识别框" else "已关闭识别框")
+    }
+
+    private fun applyDrawVisibility() {
+        if (!running || !drawEnabled) { removeDrawOverlayNow(); return }
+        val tap = TapService.instance
+        if (tap != null) tap.showDraw(scaleX, scaleY) else addServiceDrawOverlay()
+    }
+
+    private fun showResult(r: ForgeDetector.FrameResult) {
+        TapService.instance?.updateDraw(r)
+        serviceDraw?.let { it.result = r; it.invalidate() }
+    }
+
+    private fun addServiceDrawOverlay() {
+        if (serviceDraw != null) return
+        try {
+            val w = wm ?: (getSystemService(WINDOW_SERVICE) as WindowManager).also { wm = it }
+            val v = DrawOverlay(this).apply { imgScaleX = scaleX; imgScaleY = scaleY }
+            val lp = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            )
+            lp.gravity = Gravity.TOP or Gravity.START
+            lp.alpha = OVERLAY_ALPHA
+            w.addView(v, lp)
+            serviceDraw = v; serviceDrawParams = lp
+        } catch (t: Throwable) { Log.w(TAG, "addServiceDrawOverlay failed", t) }
+    }
+
+    private fun removeDrawOverlayNow() {
+        TapService.instance?.hideDraw()
+        serviceDraw?.let { try { wm?.removeViewImmediate(it) } catch (_: Throwable) {} }
+        serviceDraw = null; serviceDrawParams = null
+    }
+
+    // ================= 自检/辅助 =================
+
+    private fun selfCheck() {
+        addPanel()
+        val ov = PermCheck.overlayStatus(this)
+        val a11y = PermCheck.a11yOk(this)
+        val msg = "控制栏:${if (panel != null) "已显示" else "失败"} 无障碍:${if (a11y) "已连接" else "未连接"} $ov.detail"
+        setStatus(msg)
+        toast(msg)
+    }
+
+    private fun registerConfigReceiver() {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) { onConfigChanged() }
+        }
+        try {
+            val f = IntentFilter(Intent.ACTION_CONFIGURATION_CHANGED)
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, f, Context.RECEIVER_NOT_EXPORTED)
+            else registerReceiver(receiver, f)
+            configReceiver = receiver
+        } catch (_: Throwable) {}
+    }
+
+    private fun unregisterConfigReceiver() {
+        val r = configReceiver ?: return
+        configReceiver = null
+        try { unregisterReceiver(r) } catch (_: Throwable) {}
+    }
+
+    private fun onConfigChanged() {
+        mainHandler.post {
+            refreshMetrics()
+            val p = projection
+            if (running && p != null) captureHandler.post { releaseCapture(); if (running) doStartCapture(p) }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun refreshMetrics() {
+        val w = wm ?: (getSystemService(WINDOW_SERVICE) as WindowManager).also { wm = it }
+        val m = DisplayMetrics()
+        try { w.defaultDisplay.getRealMetrics(m) } catch (_: Throwable) { w.defaultDisplay.getMetrics(m) }
+        if (m.widthPixels > 0) screenW = m.widthPixels
+        if (m.heightPixels > 0) screenH = m.heightPixels
+        if (m.densityDpi > 0) densityDpi = m.densityDpi
+    }
+
+    private fun openAccessibilitySettings() {
+        try { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Throwable) {}
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
+
+    private fun toast(msg: String) {
+        mainHandler.post { try { Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show() } catch (_: Throwable) {} }
     }
 }
