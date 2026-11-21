@@ -183,8 +183,8 @@ class CaptureService : Service() {
         ch -= ch % 2
         scaleX = screenW.toFloat() / cw
         scaleY = screenH.toFloat() / ch
-        drawView?.scaleX = scaleX
-        drawView?.scaleY = scaleY
+        drawView?.imgScaleX = scaleX
+        drawView?.imgScaleY = scaleY
 
         captureThread = HandlerThread("forge-capture").apply { start() }
         captureHandler = Handler(captureThread!!.looper)

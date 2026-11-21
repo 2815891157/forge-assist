@@ -8,8 +8,8 @@ import android.view.View
 
 class DrawOverlay(context: Context) : View(context) {
     var result: ForgeDetector.FrameResult? = null
-    var scaleX = 1f
-    var scaleY = 1f
+    var imgScaleX = 1f
+    var imgScaleY = 1f
 
     private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -37,8 +37,8 @@ class DrawOverlay(context: Context) : View(context) {
         strokeWidth = 2f
     }
 
-    private fun sx(v: Float) = v * scaleX
-    private fun sy(v: Float) = v * scaleY
+    private fun sx(v: Float) = v * imgScaleX
+    private fun sy(v: Float) = v * imgScaleY
 
     override fun onDraw(c: Canvas) {
         super.onDraw(c)
@@ -77,7 +77,7 @@ class DrawOverlay(context: Context) : View(context) {
         }
 
         val by = sy(((r.trackT + r.trackB) / 2).toFloat())
-        val rad = r.width * 0.066f * scaleX
+        val rad = r.width * 0.066f * imgScaleX
         val lx = sx(r.width * 0.148f)
         val rx = sx(r.width * 0.854f)
         c.drawCircle(lx, by, rad, btnPaint)
