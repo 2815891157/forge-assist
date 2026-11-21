@@ -2,9 +2,7 @@ package com.forge.assist
 
 import android.app.Activity
 import android.content.ComponentName
-import android.content.Context
 import android.content.Intent
-import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -17,7 +15,6 @@ import android.widget.Toast
 
 class MainActivity : Activity() {
     private lateinit var statusText: TextView
-    private val reqCapture = 1001
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -74,7 +71,7 @@ class MainActivity : Activity() {
         statusText.text =
             "无障碍权限：${if (a11y) "已开启" else "未开启"}\n" +
             "悬浮窗权限：${if (ov) "已开启" else "未开启"}\n" +
-            "截图权限：启动时授权"
+            "截图权限：点击悬浮球播放后授权"
     }
 
     private fun isAccessibilityEnabled(): Boolean {
@@ -94,19 +91,15 @@ class MainActivity : Activity() {
             Toast.makeText(this, "请先开启悬浮窗权限", Toast.LENGTH_SHORT).show()
             return
         }
-        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        startActivityForResult(mpm.createScreenCaptureIntent(), reqCapture)
-    }
-
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == reqCapture && resultCode == RESULT_OK && data != null) {
-            val i = Intent(this, CaptureService::class.java)
-            i.putExtra("resultCode", resultCode)
-            i.putExtra("resultData", data)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i)
-            else startService(i)
-            finish()
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 3001)
         }
+        val i = Intent(this, CaptureService::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i)
+        else startService(i)
+        moveTaskToBack(true)
     }
 }

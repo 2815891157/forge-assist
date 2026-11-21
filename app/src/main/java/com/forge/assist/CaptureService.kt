@@ -7,8 +7,10 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
 import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
@@ -23,11 +25,14 @@ import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.WindowManager
 import android.widget.Toast
+import androidx.core.app.ServiceCompat
 
 class CaptureService : Service() {
     companion object {
         const val ACTION_TOGGLE = "com.forge.assist.TOGGLE"
         const val ACTION_STOP = "com.forge.assist.STOP"
+        const val ACTION_ACTIVATE = "com.forge.assist.ACTIVATE"
+        const val ACTION_PERMISSION_DENIED = "com.forge.assist.PERMISSION_DENIED"
         const val CHANNEL_ID = "forge_assist"
         const val NOTI_ID = 1001
         @Volatile var instance: CaptureService? = null
@@ -35,16 +40,14 @@ class CaptureService : Service() {
 
     private var projection: MediaProjection? = null
     private var imageReader: ImageReader? = null
-    private var virtualDisplay: android.hardware.display.VirtualDisplay? = null
-    private val detector = ForgeDetector()
+    private var virtualDisplay: VirtualDisplay? = null
+    private var detector = ForgeDetector()
 
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private lateinit var wm: WindowManager
-    private var drawView: DrawOverlay? = null
-    private var drawParams: WindowManager.LayoutParams? = null
     private var ballView: BallView? = null
     private var ballParams: WindowManager.LayoutParams? = null
 
@@ -55,6 +58,8 @@ class CaptureService : Service() {
 
     @Volatile var running = false
     private var inFlight = false
+    private var permissionPending = false
+    private var fgType = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -63,17 +68,39 @@ class CaptureService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         instance = this
-        startForeground(NOTI_ID, buildNotification())
         when (intent?.action) {
-            ACTION_TOGGLE -> { toggleRunning(); return START_STICKY }
+            ACTION_ACTIVATE -> {
+                ensureForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                val rc = intent.getIntExtra("resultCode", -1)
+                val data = intent.getParcelableExtra<Intent>("resultData")
+                if (rc != -1 && data != null) activateProjection(rc, data)
+                return START_STICKY
+            }
+            ACTION_PERMISSION_DENIED -> {
+                permissionPending = false
+                return START_STICKY
+            }
+            ACTION_TOGGLE -> {
+                ensureForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                toggleRunning()
+                return START_STICKY
+            }
             ACTION_STOP -> { stopSelf(); return START_NOT_STICKY }
         }
-        val data = intent?.getParcelableExtra<Intent>("resultData")
-        if (data == null) { stopSelf(); return START_NOT_STICKY }
-        val rc = intent.getIntExtra("resultCode", -1)
-        setupOverlays()
-        setupProjection(rc, data)
+
+        ensureForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        addBallOnly()
         return START_STICKY
+    }
+
+    private fun ensureForeground(type: Int) {
+        if (fgType == type) return
+        try {
+            ServiceCompat.startForeground(this, NOTI_ID, buildNotification(), type)
+            fgType = type
+        } catch (e: Exception) {
+            fgType = 0
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -87,11 +114,13 @@ class CaptureService : Service() {
     }
 
     private fun buildNotification(): Notification {
-        val toggleIntent = Intent(this, CaptureService::class.java).setAction(ACTION_TOGGLE)
-        val stopIntent = Intent(this, CaptureService::class.java).setAction(ACTION_STOP)
         val flag = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        val piToggle = PendingIntent.getService(this, 1, toggleIntent, flag)
-        val piStop = PendingIntent.getService(this, 2, stopIntent, flag)
+        val piToggle = PendingIntent.getService(
+            this, 1, Intent(this, CaptureService::class.java).setAction(ACTION_TOGGLE), flag
+        )
+        val piStop = PendingIntent.getService(
+            this, 2, Intent(this, CaptureService::class.java).setAction(ACTION_STOP), flag
+        )
         val b = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
         } else {
@@ -114,45 +143,108 @@ class CaptureService : Service() {
     }
 
     fun toggleRunning() {
-        running = !running
-        mainHandler.post {
-            ballView?.running = running
-            ballView?.invalidate()
-            if (!running) {
-                drawView?.result = null
-                drawView?.invalidate()
-            }
+        if (running) pauseEngine() else startEngine()
+    }
+
+    private fun startEngine() {
+        if (running) return
+        if (TapService.instance == null) {
+            Toast.makeText(this, "无障碍服务未连接，请检查系统无障碍设置", Toast.LENGTH_LONG).show()
+            return
         }
+        if (projection == null) {
+            requestCapturePermission()
+            return
+        }
+        running = true
+        mainHandler.post {
+            ballView?.running = true
+            ballView?.invalidate()
+        }
+        try {
+            detector = ForgeDetector()
+            TapService.instance?.showDraw(scaleX, scaleY)
+            startCapture()
+            updateNotification()
+            Toast.makeText(this, "已启动", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            running = false
+            stopCapture()
+            mainHandler.post {
+                ballView?.running = false
+                ballView?.invalidate()
+                removeDrawOverlayNow()
+            }
+            updateNotification()
+            Toast.makeText(this, "启动失败: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun requestCapturePermission() {
+        if (permissionPending) return
+        permissionPending = true
+        val i = Intent(this, PermissionBridgeActivity::class.java)
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            startActivity(i)
+        } catch (e: Exception) {
+            permissionPending = false
+            Toast.makeText(this, "无法请求截图权限，请打开应用重试", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun activateProjection(rc: Int, data: Intent) {
+        permissionPending = false
+        if (running) return
+        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val p = try { mpm.getMediaProjection(rc, data) } catch (e: Exception) { null }
+        if (p == null) {
+            Toast.makeText(this, "截图授权失败", Toast.LENGTH_LONG).show()
+            return
+        }
+        projection = p
+        ensureForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        if (ballView == null) addBallOnly()
+        startEngine()
+    }
+
+    private fun pauseEngine() {
+        if (!running) return
+        running = false
+        stopCapture()
+        try { projection?.stop() } catch (e: Exception) {}
+        projection = null
+        mainHandler.post {
+            ballView?.running = false
+            ballView?.invalidate()
+            removeDrawOverlayNow()
+        }
+        ensureForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         updateNotification()
-        Toast.makeText(this, if (running) "已启动" else "已暂停", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "已暂停，触控已恢复", Toast.LENGTH_SHORT).show()
     }
 
     @Suppress("DEPRECATION")
-    private fun setupOverlays() {
+    private fun addBallOnly() {
+        if (ballView != null) return
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val metrics = DisplayMetrics()
         wm.defaultDisplay.getRealMetrics(metrics)
         screenW = metrics.widthPixels
         screenH = metrics.heightPixels
-
-        drawView = DrawOverlay(this)
-        drawParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        ).apply { gravity = Gravity.TOP or Gravity.START }
-        wm.addView(drawView, drawParams)
+        var cw = screenW / 2
+        var ch = screenH / 2
+        cw -= cw % 2
+        ch -= ch % 2
+        scaleX = screenW.toFloat() / cw
+        scaleY = screenH.toFloat() / ch
 
         ballView = BallView(this, onToggle = { toggleRunning() }, onMove = { dx, dy -> moveBall(dx, dy) })
         ballParams = WindowManager.LayoutParams(
             150, 150,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
@@ -163,6 +255,10 @@ class CaptureService : Service() {
         wm.addView(ballView, ballParams)
     }
 
+    private fun removeDrawOverlayNow() {
+        TapService.instance?.hideDraw()
+    }
+
     private fun moveBall(dx: Float, dy: Float) {
         val p = ballParams ?: return
         p.x += dx.toInt()
@@ -171,10 +267,7 @@ class CaptureService : Service() {
     }
 
     @Suppress("DEPRECATION")
-    private fun setupProjection(rc: Int, data: Intent) {
-        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        projection = mpm.getMediaProjection(rc, data)
-
+    private fun startCapture() {
         val metrics = DisplayMetrics()
         wm.defaultDisplay.getRealMetrics(metrics)
         var cw = screenW / 2
@@ -183,8 +276,6 @@ class CaptureService : Service() {
         ch -= ch % 2
         scaleX = screenW.toFloat() / cw
         scaleY = screenH.toFloat() / ch
-        drawView?.imgScaleX = scaleX
-        drawView?.imgScaleY = scaleY
 
         captureThread = HandlerThread("forge-capture").apply { start() }
         captureHandler = Handler(captureThread!!.looper)
@@ -200,9 +291,24 @@ class CaptureService : Service() {
         )
     }
 
+    private fun stopCapture() {
+        inFlight = false
+        imageReader?.setOnImageAvailableListener(null, null)
+        virtualDisplay?.release()
+        virtualDisplay = null
+        imageReader?.close()
+        imageReader = null
+        captureHandler?.removeCallbacksAndMessages(null)
+        captureThread?.quitSafely()
+        captureThread = null
+        captureHandler = null
+    }
+
     private fun processImage(reader: ImageReader) {
+        if (!running) return
         val img: Image = reader.acquireLatestImage() ?: return
         try {
+            if (!running) return
             val w = img.width
             val h = img.height
             val pixels = extractRgba(img, w, h)
@@ -213,8 +319,7 @@ class CaptureService : Service() {
             }
             val r = detector.update(src, SystemClock.elapsedRealtime())
             mainHandler.post {
-                drawView?.result = r
-                drawView?.invalidate()
+                if (running) TapService.instance?.updateDraw(r)
             }
             if (running && r.tap) requestTap(r)
         } catch (e: Exception) {
@@ -258,7 +363,7 @@ class CaptureService : Service() {
     }
 
     private fun requestTap(r: ForgeDetector.FrameResult) {
-        if (inFlight) return
+        if (!running || inFlight) return
         inFlight = true
         val x = r.tapX * scaleX
         val y = r.tapY * scaleY
@@ -266,7 +371,7 @@ class CaptureService : Service() {
         captureHandler?.postDelayed(expiry, 120)
         mainHandler.post {
             val svc = TapService.instance
-            if (svc == null) {
+            if (svc == null || !running) {
                 inFlight = false
             } else {
                 svc.tap(x, y) { _ ->
@@ -280,12 +385,15 @@ class CaptureService : Service() {
     override fun onDestroy() {
         instance = null
         running = false
-        drawView?.let { try { wm.removeView(it) } catch (e: Exception) {} }
+        permissionPending = false
+        stopCapture()
+        TapService.instance?.hideDraw()
         ballView?.let { try { wm.removeView(it) } catch (e: Exception) {} }
-        virtualDisplay?.release()
-        imageReader?.close()
-        projection?.stop()
-        captureThread?.quitSafely()
+        ballView = null
+        try { projection?.stop() } catch (e: Exception) {}
+        projection = null
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        fgType = 0
         super.onDestroy()
     }
 }
