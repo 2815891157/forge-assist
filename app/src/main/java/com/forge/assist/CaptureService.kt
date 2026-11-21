@@ -146,12 +146,20 @@ class CaptureService : Service() {
         if (running) pauseEngine() else startEngine()
     }
 
+    private var engineStartRetries = 0
+
     private fun startEngine() {
         if (running) return
         if (TapService.instance == null) {
-            Toast.makeText(this, "无障碍服务未连接，请检查系统无障碍设置", Toast.LENGTH_LONG).show()
+            if (engineStartRetries < 30) {
+                engineStartRetries++
+                mainHandler.postDelayed({ startEngine() }, 100)
+            } else {
+                Toast.makeText(this, "无障碍服务未连接，请检查系统无障碍设置", Toast.LENGTH_LONG).show()
+            }
             return
         }
+        engineStartRetries = 0
         if (projection == null) {
             requestCapturePermission()
             return

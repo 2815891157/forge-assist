@@ -3,7 +3,9 @@ package com.forge.assist
 import android.app.Activity
 import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.view.accessibility.AccessibilityManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -35,7 +37,7 @@ class MainActivity : Activity() {
             setPadding(0, 0, 0, 40)
         }
         val ver = TextView(this).apply {
-            text = "版本 1.1-p0fix"
+            text = "版本 1.2-fix3"
             textSize = 14f
             gravity = Gravity.CENTER
             setPadding(0, 0, 0, 20)
@@ -82,11 +84,22 @@ class MainActivity : Activity() {
     }
 
     private fun isAccessibilityEnabled(): Boolean {
+        if (TapService.instance != null) return true
         val expected = ComponentName(this, TapService::class.java).flattenToString()
+        val shortForm = "${packageName}/${TapService::class.java.simpleName}"
         val enabled = try {
             Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: ""
         } catch (e: Exception) { "" }
-        return enabled.split(':').any { it.equals(expected, ignoreCase = true) }
+        val bySetting = enabled.split(':').any {
+            it.equals(expected, ignoreCase = true) || it.equals(shortForm, ignoreCase = true) ||
+                it.endsWith(".${TapService::class.java.simpleName}", ignoreCase = true)
+        }
+        if (bySetting) return true
+        return try {
+            val am = getSystemService(ACCESSIBILITY_SERVICE) as AccessibilityManager
+            am.getEnabledAccessibilityServiceList(AccessibilityManager.FEEDBACK_ALL_MASK)
+                .any { it.id.equals(expected, ignoreCase = true) || it.id.equals(shortForm, ignoreCase = true) }
+        } catch (e: Exception) { false }
     }
 
     private fun startAssist() {
@@ -94,19 +107,30 @@ class MainActivity : Activity() {
             Toast.makeText(this, "请先开启无障碍权限", Toast.LENGTH_SHORT).show()
             return
         }
-        if (!Settings.canDrawOverlays(this)) {
+        if (!Settings.canDrawOverlays(this) && CaptureService.instance == null) {
             Toast.makeText(this, "请先开启悬浮窗权限", Toast.LENGTH_SHORT).show()
             return
         }
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
-            android.content.pm.PackageManager.PERMISSION_GRANTED
+            PackageManager.PERMISSION_GRANTED
         ) {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 3001)
+            return
         }
+        startServiceAndExit()
+    }
+
+    private fun startServiceAndExit() {
         val i = Intent(this, CaptureService::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i)
         else startService(i)
-        moveTaskToBack(true)
+        Toast.makeText(this, "已启动，请点击悬浮球播放", Toast.LENGTH_LONG).show()
+        finish()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 3001) startServiceAndExit()
     }
 }

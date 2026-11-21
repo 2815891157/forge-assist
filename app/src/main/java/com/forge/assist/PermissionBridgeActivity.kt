@@ -34,6 +34,6 @@ class PermissionBridgeActivity : Activity() {
             })
             Toast.makeText(this, "未授权截图，未启动识别", Toast.LENGTH_LONG).show()
         }
-        finish()
+        finishAndRemoveTask()
     }
 }
