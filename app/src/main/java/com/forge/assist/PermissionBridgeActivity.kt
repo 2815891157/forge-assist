@@ -21,13 +21,25 @@ class PermissionBridgeActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == reqCapture && resultCode == RESULT_OK && data != null) {
-            val i = Intent(this, CaptureService::class.java).apply {
-                action = CaptureService.ACTION_ACTIVATE
-                putExtra("resultCode", resultCode)
-                putExtra("resultData", data)
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val p = try { mpm.getMediaProjection(resultCode, data) } catch (e: Exception) { null }
+            if (p != null) {
+                val svc = CaptureService.instance
+                if (svc != null) {
+                    svc.activateWithProjection(p)
+                } else {
+                    CaptureService.pendingProjection = p
+                    CaptureService.pendingRc = resultCode
+                    CaptureService.pendingData = data
+                    val i = Intent(this, CaptureService::class.java).apply {
+                        action = CaptureService.ACTION_ACTIVATE
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i)
+                    else startService(i)
+                }
+            } else {
+                Toast.makeText(this, "截图授权失败", Toast.LENGTH_LONG).show()
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i)
-            else startService(i)
         } else {
             startService(Intent(this, CaptureService::class.java).apply {
                 action = CaptureService.ACTION_PERMISSION_DENIED
