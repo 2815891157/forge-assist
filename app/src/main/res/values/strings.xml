@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">锻造助手</string>
+    <string name="accessibility_desc">锻造助手：用于在识别到判定线进入目标区时自动点击按钮。</string>
+</resources>

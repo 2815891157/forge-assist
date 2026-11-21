@@ -1,0 +1,59 @@
+name: detector-test
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'samples/**'
+      - 'tools/**'
+      - 'app/src/main/java/**'
+      - '.github/workflows/detector-test.yml'
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Check ffmpeg
+        run: ffmpeg -version | head -1
+
+      - name: Extract all frames (60fps, PNG, full range)
+        run: |
+          mkdir -p frames out
+          ffmpeg -hide_banner -loglevel error -i samples/forge.mp4 \
+            -vsync 0 -frame_pts 1 -pix_fmt rgb24 -color_range pc \
+            frames/%06d.png
+          echo "frames=$(ls frames | wc -l)"
+
+      - name: Compile detector harness
+        run: |
+          mkdir -p build
+          javac -d build \
+            app/src/main/java/com/forge/assist/ForgeDetector.java \
+            tools/DetectorVideoTest.java
+
+      - name: Run detector regression
+        run: java -cp build DetectorVideoTest frames out 50 0.030
+
+      - name: Build annotated playback video
+        run: |
+          ffmpeg -hide_banner -loglevel error -framerate 60 \
+            -i out/%06d.jpg -c:v libx264 -pix_fmt yuv420p -crf 23 \
+            -movflags +faststart out/detect.mp4
+          ls -lh out/detect.mp4
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: detector-regression
+          path: |
+            out/summary.csv
+            out/detect.mp4
+            out/*.jpg
+          if-no-files-found: error
