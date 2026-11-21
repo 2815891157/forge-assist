@@ -32,6 +32,39 @@ class ControlPanel(
     private var startY = 0
     private var dragging = false
 
+    private val dragListener = OnTouchListener { _, ev ->
+        val lp = layoutParams as? WindowManager.LayoutParams ?: return@OnTouchListener false
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                startX = lp.x
+                startY = lp.y
+                downRawX = ev.rawX
+                downRawY = ev.rawY
+                dragging = false
+                true
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                val dx = ev.rawX - downRawX
+                val dy = ev.rawY - downRawY
+                if (!dragging && (abs(dx) > slop || abs(dy) > slop)) dragging = true
+                if (dragging) {
+                    lp.x = startX + dx.toInt()
+                    lp.y = startY + dy.toInt()
+                    try {
+                        (context.getSystemService(Context.WINDOW_SERVICE) as WindowManager)
+                            .updateViewLayout(this@ControlPanel, lp)
+                    } catch (_: Throwable) {
+                    }
+                }
+                true
+            }
+
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> true
+            else -> false
+        }
+    }
+
     init {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
@@ -81,34 +114,6 @@ class ControlPanel(
             layoutParams = LayoutParams(s, s).apply { marginEnd = dp(4) }
             setOnClickListener { action() }
         }
-
-    private val dragListener = OnTouchListener { _, ev ->
-        val lp = layoutParams as? WindowManager.LayoutParams ?: return@OnTouchListener false
-        when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                startX = lp.x; startY = lp.y
-                downRawX = ev.rawX; downRawY = ev.rawY
-                dragging = false
-                true
-            }
-            MotionEvent.ACTION_MOVE -> {
-                val dx = ev.rawX - downRawX
-                val dy = ev.rawY - downRawY
-                if (!dragging && (abs(dx) > slop || abs(dy) > slop)) dragging = true
-                if (dragging) {
-                    lp.x = startX + dx.toInt()
-                    lp.y = startY + dy.toInt()
-                    try {
-                        (context.getSystemService(Context.WINDOW_SERVICE) as WindowManager)
-                            .updateViewLayout(this@ControlPanel, lp)
-                    } catch (_: Throwable) {}
-                }
-                true
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> true
-            else -> false
-        }
-    }
 
     private fun dp(v: Int): Int = (v * density + 0.5f).toInt()
 }
