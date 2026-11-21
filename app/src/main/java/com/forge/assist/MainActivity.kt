@@ -1,5 +1,6 @@
 package com.forge.assist
 
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
 import android.content.ComponentName
 import android.content.Intent
@@ -97,7 +98,7 @@ class MainActivity : Activity() {
         if (bySetting) return true
         return try {
             val am = getSystemService(ACCESSIBILITY_SERVICE) as AccessibilityManager
-            am.getEnabledAccessibilityServiceList(AccessibilityManager.FEEDBACK_ALL_MASK)
+            am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
                 .any { it.id.equals(expected, ignoreCase = true) || it.id.equals(shortForm, ignoreCase = true) }
         } catch (e: Exception) { false }
     }
