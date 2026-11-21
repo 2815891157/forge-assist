@@ -34,6 +34,12 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             setPadding(0, 0, 0, 40)
         }
+        val ver = TextView(this).apply {
+            text = "版本 1.1-p0fix"
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, 20)
+        }
         val btnA11y = Button(this).apply { text = "1. 开启无障碍权限" }
         val btnOverlay = Button(this).apply { text = "2. 开启悬浮窗权限" }
         val btnStart = Button(this).apply { text = "启动" }
@@ -42,6 +48,7 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = 24 }
         root.addView(title)
+        root.addView(ver)
         root.addView(statusText)
         root.addView(btnA11y, lp())
         root.addView(btnOverlay, lp())
