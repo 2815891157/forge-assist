@@ -47,7 +47,7 @@ jobs:
       - name: Build annotated playback video
         run: |
           ffmpeg -hide_banner -loglevel error -framerate 60 \
-            -i out/%06d.jpg -c:v libx264 -pix_fmt yuv420p -crf 23 \
+            -i out/%06d.jpg -vf "pad=ceil(iw/2)*2:ceil(ih/2)*2" -c:v libx264 -pix_fmt yuv420p -crf 23 \
             -movflags +faststart out/detect.mp4
           ls -lh out/detect.mp4
 
