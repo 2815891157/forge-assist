@@ -54,7 +54,7 @@ class CaptureService : Service() {
         @Volatile var pendingRc: Int = -1
         @Volatile var pendingData: Intent? = null
         @Volatile var drawEnabled = false
-        @Volatile var EXCLUDE_FROM_CAPTURE = false
+        @Volatile var EXCLUDE_FROM_CAPTURE = true
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -587,7 +587,7 @@ class CaptureService : Service() {
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or FLAG_SECURE_VALUE,
                 PixelFormat.TRANSLUCENT
             )
             lp.gravity = Gravity.TOP or Gravity.START
