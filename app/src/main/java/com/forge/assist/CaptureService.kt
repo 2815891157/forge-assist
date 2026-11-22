@@ -61,7 +61,10 @@ class CaptureService : Service() {
         fun excludeFromCapture(lp: WindowManager.LayoutParams) {
             if (!EXCLUDE_FROM_CAPTURE) return
             if (Build.VERSION.SDK_INT >= 30) {
-                try { lp.setExcludeFromCapture(true) } catch (_: Throwable) {}
+                try {
+                    val m = WindowManager.LayoutParams::class.java.getMethod("setExcludeFromCapture", Boolean::class.javaPrimitiveType)
+                    m.invoke(lp, true)
+                } catch (_: Throwable) {}
             }
         }
     }
