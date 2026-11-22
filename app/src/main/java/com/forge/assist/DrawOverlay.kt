@@ -116,11 +116,12 @@ class DrawOverlay(context: Context) : View(context) {
             canvas.drawLine(x, sy(r.barT - 8), x, sy(r.barB + 8), predPaint)
         }
 
-        // 两个按钮圈：只在标定成功后才画（旧版无条件画 → 未标定时变成顶部两个半圆）
-        val by = sy((r.trackT + r.trackB) / 2)
-        val rad = r.width * 0.066f * imgScaleX
-        canvas.drawCircle(sx((r.width * 0.148f).toInt()), by, rad, btnPaint)
-        canvas.drawCircle(sx((r.width * 0.854f).toInt()), by, rad, btnPaint)
+        // 两个按钮圈：画在引擎标定的真实按钮中心（固定元素，一次锁定），半径按参考图比例
+        val rad = r.width * 0.070f * imgScaleX
+        if (r.btnLX > 0 && r.btnRX > 0) {
+            canvas.drawCircle(sx(r.btnLX), sy(r.btnLY), rad, btnPaint)
+            canvas.drawCircle(sx(r.btnRX), sy(r.btnRY), rad, btnPaint)
+        }
     }
 
     private fun titleFor(reason: String): String = when (reason) {
@@ -135,7 +136,7 @@ class DrawOverlay(context: Context) : View(context) {
 
         "recalibrate-failed" -> "判定条位置变了或短暂消失，把锻造界面完整留在屏幕上即可重新锁定"
 
-        else -> "判定条要出现在屏幕下方 45%~95% 区域内才会被锁定；" +
+        else -> "锻造条要出现在画面约 73%~82% 高度处才会被锁定；" +
             "确认游戏画面本身能被录屏（部分应用禁止被截取，画面会是全黑）"
     }
 
@@ -166,8 +167,8 @@ class DrawOverlay(context: Context) : View(context) {
     private fun drawSearchArea(canvas: Canvas, r: ForgeDetector.FrameResult) {
         val w = if (r.width > 0) r.width else width
         val h = if (r.height > 0) r.height else height
-        val x0 = (w * 0.20f).toInt(); val x1 = (w * 0.80f).toInt()
-        val y0 = (h * 0.45f).toInt(); val y1 = (h * 0.95f).toInt()
+        val x0 = (w * 0.30f).toInt(); val x1 = (w * 0.72f).toInt()
+        val y0 = (h * 0.68f).toInt(); val y1 = (h * 0.86f).toInt()
         val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = Color.parseColor("#55FFFFFF"); strokeWidth = 2f }
         canvas.drawRect(sx(x0), sy(y0), sx(x1), sy(y1), p)
     }
