@@ -642,14 +642,14 @@ class CaptureService : Service() {
 
     @Suppress("DEPRECATION")
     private fun refreshMetrics() {
-        val w = wm ?: (getSystemService(WINDOW_SERVICE) as WindowManager).also { wm = it }
+        val windowManager = wm ?: (getSystemService(WINDOW_SERVICE) as WindowManager).also { wm = it }
         val m = DisplayMetrics()
-        try { w.defaultDisplay.getRealMetrics(m) } catch (_: Throwable) { w.defaultDisplay.getMetrics(m) }
-        var w = m.widthPixels
-        var h = m.heightPixels
-        if (w > 0 && h > 0 && w < h) { val t = w; w = h; h = t }
-        if (w > 0) screenW = w
-        if (h > 0) screenH = h
+        try { windowManager.defaultDisplay.getRealMetrics(m) } catch (_: Throwable) { windowManager.defaultDisplay.getMetrics(m) }
+        var pw = m.widthPixels
+        var ph = m.heightPixels
+        if (pw > 0 && ph > 0 && pw < ph) { val t = pw; pw = ph; ph = t }
+        if (pw > 0) screenW = pw
+        if (ph > 0) screenH = ph
         if (m.densityDpi > 0) densityDpi = m.densityDpi
     }
 
