@@ -47,7 +47,6 @@ class CaptureService : Service() {
         const val CHANNEL_ID = "forge_assist"
         const val NOTI_ID = 1001
         const val OVERLAY_ALPHA = 0.79f
-        const val FLAG_SECURE_VALUE = 0x00002000
 
         @Volatile var instance: CaptureService? = null
         @Volatile var pendingProjection: MediaProjection? = null
@@ -55,6 +54,16 @@ class CaptureService : Service() {
         @Volatile var pendingData: Intent? = null
         @Volatile var drawEnabled = false
         @Volatile var EXCLUDE_FROM_CAPTURE = true
+
+        /** Exclude our overlay from MediaProjection capture WITHOUT FLAG_SECURE
+         *  (FLAG_SECURE makes the whole screen unrecordable -> system recorder
+         *  shows "涉及隐私，暂不支持录屏"). setExcludeFromCapture is API 30+. */
+        fun excludeFromCapture(lp: WindowManager.LayoutParams) {
+            if (!EXCLUDE_FROM_CAPTURE) return
+            if (Build.VERSION.SDK_INT >= 30) {
+                try { lp.setExcludeFromCapture(true) } catch (_: Throwable) {}
+            }
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -587,11 +596,12 @@ class CaptureService : Service() {
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or FLAG_SECURE_VALUE,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             )
             lp.gravity = Gravity.TOP or Gravity.START
             lp.alpha = OVERLAY_ALPHA
+            excludeFromCapture(lp)
             w.addView(v, lp)
             serviceDraw = v; serviceDrawParams = lp
         } catch (t: Throwable) { Log.w(TAG, "addServiceDrawOverlay failed", t) }

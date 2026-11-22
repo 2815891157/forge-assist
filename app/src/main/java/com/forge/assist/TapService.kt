@@ -144,7 +144,6 @@ class TapService : AccessibilityService() {
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-            if (CaptureService.EXCLUDE_FROM_CAPTURE) flags = flags or CaptureService.FLAG_SECURE_VALUE
             val lp = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
@@ -154,6 +153,7 @@ class TapService : AccessibilityService() {
                 android.graphics.PixelFormat.TRANSLUCENT
             )
             lp.alpha = OVERLAY_ALPHA
+            CaptureService.excludeFromCapture(lp)
             wm.addView(view, lp)
             drawWm = wm
             drawView = view
