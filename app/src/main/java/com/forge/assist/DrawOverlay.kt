@@ -77,7 +77,8 @@ class DrawOverlay(context: Context) : View(context) {
         }
 
         if (!r.calibrated) {
-            drawHint(canvas, titleFor(r.reason), detailFor(r.reason))
+            drawSearchArea(canvas, r)
+            drawHint(canvas, titleFor(r.reason), detailFor(r.reason) + " [${r.width}x${r.height} ${r.reason}]")
             return
         }
 
@@ -160,5 +161,14 @@ class DrawOverlay(context: Context) : View(context) {
         var end = text.length
         while (end > 1 && hintText.measureText(text.substring(0, end) + "…") > maxWidth) end--
         return text.substring(0, end) + "…"
+    }
+
+    private fun drawSearchArea(canvas: Canvas, r: ForgeDetector.FrameResult) {
+        val w = if (r.width > 0) r.width else width
+        val h = if (r.height > 0) r.height else height
+        val x0 = (w * 0.20f).toInt(); val x1 = (w * 0.80f).toInt()
+        val y0 = (h * 0.45f).toInt(); val y1 = (h * 0.95f).toInt()
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = Color.parseColor("#55FFFFFF"); strokeWidth = 2f }
+        canvas.drawRect(sx(x0), sy(y0), sx(x1), sy(y1), p)
     }
 }
