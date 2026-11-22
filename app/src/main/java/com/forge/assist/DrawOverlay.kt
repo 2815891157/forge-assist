@@ -77,7 +77,7 @@ class DrawOverlay(context: Context) : View(context) {
         }
 
         if (!r.calibrated) {
-            drawSearchArea(canvas, r)
+            // Nothing detected this frame -> draw no lines at all (no stale boxes).
             drawHint(canvas, "${titleFor(r.reason)} [${r.width}x${r.height}]", detailFor(r.reason))
             return
         }

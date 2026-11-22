@@ -11,8 +11,8 @@ android {
         applicationId = "com.forge.assist"
         minSdk = 26
         targetSdk = 34
-        versionCode = 12
-        versionName = "1.6-panel7"
+        versionCode = 13
+        versionName = "1.7-panel8"
     }
 
     buildTypes {
