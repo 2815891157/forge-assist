@@ -63,7 +63,7 @@ class DrawOverlay(context: Context) : View(context) {
         color = Color.WHITE
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        textSize = 15f * resources.displayMetrics.scaledDensity
+        textSize = 12f * resources.displayMetrics.scaledDensity
     }
 
     private fun sx(v: Int): Float = imgScaleX * v
@@ -78,7 +78,7 @@ class DrawOverlay(context: Context) : View(context) {
 
         if (!r.calibrated) {
             drawSearchArea(canvas, r)
-            drawHint(canvas, titleFor(r.reason), detailFor(r.reason) + " [${r.width}x${r.height} ${r.reason}]")
+            drawHint(canvas, "${titleFor(r.reason)} [${r.width}x${r.height}]", detailFor(r.reason))
             return
         }
 

@@ -38,7 +38,7 @@ class MainActivity : Activity() {
             setPadding(0, 0, 0, 40)
         }
         val ver = TextView(this).apply {
-            text = "版本 1.4-panel3"
+            text = "版本 1.4-panel4"
             textSize = 14f
             gravity = Gravity.CENTER
             setPadding(0, 0, 0, 20)

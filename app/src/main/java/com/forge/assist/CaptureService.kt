@@ -645,8 +645,11 @@ class CaptureService : Service() {
         val w = wm ?: (getSystemService(WINDOW_SERVICE) as WindowManager).also { wm = it }
         val m = DisplayMetrics()
         try { w.defaultDisplay.getRealMetrics(m) } catch (_: Throwable) { w.defaultDisplay.getMetrics(m) }
-        if (m.widthPixels > 0) screenW = m.widthPixels
-        if (m.heightPixels > 0) screenH = m.heightPixels
+        var w = m.widthPixels
+        var h = m.heightPixels
+        if (w > 0 && h > 0 && w < h) { val t = w; w = h; h = t }
+        if (w > 0) screenW = w
+        if (h > 0) screenH = h
         if (m.densityDpi > 0) densityDpi = m.densityDpi
     }
 
