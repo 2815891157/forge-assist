@@ -222,7 +222,7 @@ class CaptureService : Service() {
         try {
             val w = wm ?: (getSystemService(WINDOW_SERVICE) as WindowManager).also { wm = it }
             refreshMetrics()
-            val p = ControlPanel(this, onToggle = { toggleEngine() }, onClose = { shutdownAll("已关闭") })
+            val p = ControlPanel(this, onToggle = { toggleEngine() }, onClose = { shutdownAll("已关闭") }, onDrawToggle = { toggleDraw() })
             val lp = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -252,6 +252,7 @@ class CaptureService : Service() {
     private fun updatePanel() {
         panel?.setRunning(running)
         panel?.setStatus(statusText)
+        panel?.setDrawEnabled(drawEnabled)
     }
 
     private fun setStatus(msg: String, error: Boolean = false) {

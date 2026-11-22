@@ -17,11 +17,13 @@ import kotlin.math.abs
 class ControlPanel(
     context: Context,
     private val onToggle: () -> Unit,
-    private val onClose: () -> Unit
+    private val onClose: () -> Unit,
+    private val onDrawToggle: () -> Unit
 ) : LinearLayout(context) {
 
     private val ball: TextView
     private val close: TextView
+    private val drawBtn: TextView
     private val status: TextView
 
     private val density = resources.displayMetrics.density
@@ -76,6 +78,7 @@ class ControlPanel(
 
         ball = circleButton("▶", 44) { onToggle() }
         close = circleButton("✕", 36) { onClose() }
+        drawBtn = circleButton("框", 36) { onDrawToggle() }.apply { textSize = 11f }
         status = TextView(context).apply {
             text = "未开始"
             setTextColor(Color.WHITE)
@@ -86,6 +89,7 @@ class ControlPanel(
 
         addView(ball)
         addView(status)
+        addView(drawBtn)
         addView(close)
         status.setOnTouchListener(dragListener)
         ball.setOnLongClickListener { onClose(); true }
@@ -98,6 +102,11 @@ class ControlPanel(
     fun setStatus(text: String, error: Boolean = false) {
         status.text = text
         status.setTextColor(if (error) Color.parseColor("#FF8A80") else Color.WHITE)
+    }
+
+    fun setDrawEnabled(enabled: Boolean) {
+        drawBtn.text = if (enabled) "框开" else "框"
+        drawBtn.setTextColor(if (enabled) Color.parseColor("#80CBC4") else Color.WHITE)
     }
 
     private fun circleButton(label: String, sizeDp: Int, action: () -> Unit): TextView =
