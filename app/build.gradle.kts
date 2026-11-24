@@ -11,8 +11,8 @@ android {
         applicationId = "com.forge.assist"
         minSdk = 26
         targetSdk = 34
-        versionCode = 15
-        versionName = "2.1-debug"
+        versionCode = 16
+        versionName = "2.1.1-debug"
     }
 
     buildTypes {

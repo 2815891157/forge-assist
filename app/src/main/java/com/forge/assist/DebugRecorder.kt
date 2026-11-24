@@ -2,6 +2,7 @@ package com.forge.assist
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
@@ -103,14 +104,30 @@ class DebugRecorder(private val context: Context) {
 
         val inIdx = c.dequeueInputBuffer(10_000)
         if (inIdx < 0) return
-        val buf = c.getInputBuffer(inIdx) ?: return
-        // 原始帧步长是 w；编码尺寸可能因偶数化少 1px
-        val yuv = argbToYuv(argb, w, encW, encH, colorFormat)
-        buf.clear()
-        buf.put(yuv)
-
         val pts = if (firstPtsUs < 0L) { firstPtsUs = ptsUs; 0L } else max(0L, ptsUs - firstPtsUs)
-        c.queueInputBuffer(inIdx, 0, yuv.size, pts, 0)
+
+        val buf = try { c.getInputBuffer(inIdx) } catch (_: Throwable) { null }
+        val cap = buf?.capacity()?.takeIf { it > 0 } ?: (encW * encH * 3 / 2)
+
+        // 首选：按编码器给出的 Image plane 真实 stride/pixelStride 填，兼容任意布局（NV12/NV21/I420）
+        var queued = false
+        try {
+            val img = c.getInputImage(inIdx)
+            if (img != null) {
+                fillImage(img, argb, w)
+                c.queueInputBuffer(inIdx, 0, cap, pts, 0)
+                queued = true
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "getInputImage failed, fallback packed", t)
+        }
+        if (!queued) {
+            if (buf == null) return
+            val yuv = argbToYuv(argb, w, encW, encH, colorFormat)
+            buf.clear()
+            buf.put(yuv)
+            c.queueInputBuffer(inIdx, 0, yuv.size, pts, 0)
+        }
         frames++
         drain(c, false)
     }
@@ -128,6 +145,8 @@ class DebugRecorder(private val context: Context) {
             c.codecInfo.getCapabilitiesForType(MIME).colorFormats.toSet()
         } catch (t: Throwable) { emptySet<Int>() }
         colorFormat = when {
+            fmts.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible) ->
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
             fmts.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar) ->
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
             fmts.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar) ->
@@ -271,9 +290,63 @@ class DebugRecorder(private val context: Context) {
         outFile = null
     }
 
-    // ---------------- ARGB -> YUV420 ----------------
+    // ---------------- ARGB -> YUV420（按 Image 真实布局填充） ----------------
 
     private fun clamp(v: Int) = if (v < 0) 0 else if (v > 255) 255 else v
+
+    /**
+     * 按编码器 Image 的每个 plane 的 rowStride/pixelStride 逐点写入 Y/U/V，
+     * 自动适配 NV12/NV21/I420 以及带 padding 的行跨距。返回写入到的最大字节数。
+     * 取色采用每个 2x2 块左上像素（调试用，足够）。
+     */
+    private fun fillImage(img: Image, argb: IntArray, stride: Int) {
+        val yp = img.planes[0]
+        val up = img.planes[1]
+        val vp = img.planes[2]
+        val yb = yp.buffer
+        val yr = yp.rowStride
+        val yps = yp.pixelStride
+
+        for (j in 0 until encH) {
+            var pos = j * yr
+            val row = j * stride
+            for (i in 0 until encW) {
+                val p = argb[row + i]
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                val b = p and 0xFF
+                val y = (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16)
+                yb.put(pos, clamp(y).toByte())
+                pos += yps
+            }
+        }
+
+        val cw = encW / 2
+        val ch = encH / 2
+        val ub = up.buffer
+        val ur = up.rowStride
+        val ups = up.pixelStride
+        val vb = vp.buffer
+        val vr = vp.rowStride
+        val vps = vp.pixelStride
+        for (j in 0 until ch) {
+            var upos = j * ur
+            var vpos = j * vr
+            val row = (j * 2) * stride
+            for (i in 0 until cw) {
+                val p = argb[row + i * 2]
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                val b = p and 0xFF
+                val u = (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128)
+                val v = (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128)
+                ub.put(upos, clamp(u).toByte())
+                vb.put(vpos, clamp(v).toByte())
+                upos += ups
+                vpos += vps
+            }
+        }
+    }
 
     /** stride = 原始帧每行像素数；w/h = 编码尺寸（偶数）。 */
     private fun argbToYuv(argb: IntArray, stride: Int, w: Int, h: Int, fmt: Int): ByteArray {
