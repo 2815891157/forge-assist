@@ -5,6 +5,7 @@ import android.content.Context
 import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.MediaScannerConnection
@@ -24,12 +25,20 @@ import kotlin.math.max
 
 /**
  * 调试录制：把「原样喂给引擎」的 ROI 帧逐帧编码成 mp4。
- * 帧数据就是 RoiEngine.feed 收到的那一份 IntArray(ARGB)，不做缩放/加边/叠加。
- * 唯一偏差：H.264 的 YUV420 需要偶数宽高，若 ROI 为奇数会最多裁掉 1px。
+ * 帧就是 RoiEngine.feed 收到的那一份 IntArray(ARGB)，不缩放、不加边、不叠加。
+ * 唯一偏差：H.264 的 YUV420 需要偶数宽高，ROI 为奇数时最多裁 1px。
  *
- * 所有编码/封装都在独立 HandlerThread 上串行执行；enqueue 不阻塞采集线程。
+ * 颜色策略：优先用系统「软件」H.264 编码器（布局固定为 I420 平面），
+ * 再按 MediaCodec 给出的 Image plane 的 rowStride/pixelStride 逐点填 Y/U/V，
+ * 不再假设 NV12/NV21，避免硬编码器 stride/padding 造成的整屏偏色。
+ *
+ * 生命周期：每次 stop 都保证释放 codec/muxer；无有效帧则删除空条目，
+ * 避免残留空文件与编码器泄漏导致后续录像失败。
  */
-class DebugRecorder(private val context: Context) {
+class DebugRecorder(
+    private val context: Context,
+    private val onInfo: ((String) -> Unit)? = null,
+) {
 
     companion object {
         private const val TAG = "DebugRecorder"
@@ -44,6 +53,7 @@ class DebugRecorder(private val context: Context) {
     @Volatile private var active = false
 
     private var codec: MediaCodec? = null
+    private var codecName = ""
     private var muxer: MediaMuxer? = null
     private var trackIndex = -1
     private var muxerStarted = false
@@ -59,6 +69,8 @@ class DebugRecorder(private val context: Context) {
     fun start() {
         stop()
         active = true
+        frames = 0
+        firstPtsUs = -1L
         val t = HandlerThread("DebugRecorder").also { it.start() }
         thread = t
         handler = Handler(t.looper)
@@ -109,7 +121,6 @@ class DebugRecorder(private val context: Context) {
         val buf = try { c.getInputBuffer(inIdx) } catch (_: Throwable) { null }
         val cap = buf?.capacity()?.takeIf { it > 0 } ?: (encW * encH * 3 / 2)
 
-        // 首选：按编码器给出的 Image plane 真实 stride/pixelStride 填，兼容任意布局（NV12/NV21/I420）
         var queued = false
         try {
             val img = c.getInputImage(inIdx)
@@ -138,19 +149,24 @@ class DebugRecorder(private val context: Context) {
         if (ew < 2 || eh < 2) return false
         encW = ew; encH = eh
 
-        val c = try { MediaCodec.createEncoderByType(MIME) } catch (t: Throwable) {
-            Log.w(TAG, "createEncoder failed", t); return false
+        val name = pickCodecName()
+        val c = try {
+            if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createEncoderByType(MIME)
+        } catch (t: Throwable) {
+            Log.w(TAG, "createEncoder failed ($name)", t); return false
         }
+        codecName = c.name
+
         val fmts = try {
             c.codecInfo.getCapabilitiesForType(MIME).colorFormats.toSet()
         } catch (t: Throwable) { emptySet<Int>() }
         colorFormat = when {
+            fmts.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar) ->
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
             fmts.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible) ->
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
             fmts.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar) ->
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
-            fmts.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar) ->
-                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
             else -> MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
         }
 
@@ -164,17 +180,42 @@ class DebugRecorder(private val context: Context) {
             c.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             c.start()
         } catch (t: Throwable) {
-            Log.w(TAG, "configure/start failed", t)
+            Log.w(TAG, "configure/start failed ($codecName)", t)
             try { c.release() } catch (_: Throwable) {}
             return false
         }
         if (!createMuxer()) {
-            try { c.stop(); c.release() } catch (_: Throwable) {}
+            try { c.stop() } catch (_: Throwable) {}
+            try { c.release() } catch (_: Throwable) {}
             return false
         }
         codec = c
-        Log.i(TAG, "encoder ${ew}x${eh} color=$colorFormat")
+        Log.i(TAG, "encoder=$codecName ${ew}x${eh} color=$colorFormat")
         return true
+    }
+
+    /** 优先选软件编码器（I420 平面布局稳定）；没有则退回第一个可用编码器。 */
+    private fun pickCodecName(): String? {
+        return try {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            var fallback: String? = null
+            for (info in list.codecInfos) {
+                if (!info.isEncoder) continue
+                if (info.supportedTypes.none { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) }) continue
+                val software = if (Build.VERSION.SDK_INT >= 29) {
+                    !info.isHardwareAccelerated
+                } else {
+                    val n = info.name.lowercase(Locale.US)
+                    n.contains("sw") || n.contains("software") || n.contains("android") || n.contains("google")
+                }
+                if (software) return info.name
+                if (fallback == null) fallback = info.name
+            }
+            fallback
+        } catch (t: Throwable) {
+            Log.w(TAG, "pickCodecName failed", t)
+            null
+        }
     }
 
     private fun drain(c: MediaCodec, eos: Boolean) {
@@ -213,29 +254,35 @@ class DebugRecorder(private val context: Context) {
     }
 
     private fun finish(t: HandlerThread?) {
-        try {
-            val c = codec
-            if (c != null) {
-                try {
-                    val inIdx = c.dequeueInputBuffer(10_000)
-                    if (inIdx >= 0) c.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                } catch (_: Throwable) {}
-                drain(c, true)
-                try { c.stop() } catch (_: Throwable) {}
-                try { c.release() } catch (_: Throwable) {}
-            }
-        } catch (t: Throwable) {
-            Log.w(TAG, "finish codec failed", t)
-        }
+        active = false
+        val c = codec
         codec = null
+        if (c != null) {
+            try {
+                val inIdx = c.dequeueInputBuffer(10_000)
+                if (inIdx >= 0) c.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+            } catch (_: Throwable) {}
+            try { drain(c, true) } catch (t: Throwable) { Log.w(TAG, "drain eos failed", t) }
+            try { c.stop() } catch (_: Throwable) {}
+            try { c.release() } catch (_: Throwable) {}   // 必须释放，否则后续录像建不出编码器
+        }
+
+        val started = muxerStarted
         releaseMuxer()
-        finalizeOutput()
-        Log.i(TAG, "saved frames=$frames")
+        if (started && frames > 0) {
+            finalizeOutput()
+            Log.i(TAG, "saved frames=$frames codec=$codecName")
+            onInfo?.invoke("调试视频已保存：$frames 帧")
+        } else {
+            discardOutput()
+            Log.i(TAG, "no frames, discarded (codec=$codecName)")
+            onInfo?.invoke("调试录制失败（未编码到帧）")
+        }
         try { t?.quitSafely() } catch (_: Throwable) {}
     }
 
     private fun createMuxer(): Boolean {
-        val name = "forge_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".mp4"
+        val name = "forge_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date()) + ".mp4"
         return try {
             if (Build.VERSION.SDK_INT >= 29) {
                 val values = ContentValues().apply {
@@ -290,15 +337,22 @@ class DebugRecorder(private val context: Context) {
         outFile = null
     }
 
+    private fun discardOutput() {
+        try { pfd?.close() } catch (_: Throwable) {}
+        pfd = null
+        val uri = pendingUri
+        if (uri != null) {
+            try { context.contentResolver.delete(uri, null, null) } catch (_: Throwable) {}
+        }
+        pendingUri = null
+        try { outFile?.delete() } catch (_: Throwable) {}
+        outFile = null
+    }
+
     // ---------------- ARGB -> YUV420（按 Image 真实布局填充） ----------------
 
     private fun clamp(v: Int) = if (v < 0) 0 else if (v > 255) 255 else v
 
-    /**
-     * 按编码器 Image 的每个 plane 的 rowStride/pixelStride 逐点写入 Y/U/V，
-     * 自动适配 NV12/NV21/I420 以及带 padding 的行跨距。返回写入到的最大字节数。
-     * 取色采用每个 2x2 块左上像素（调试用，足够）。
-     */
     private fun fillImage(img: Image, argb: IntArray, stride: Int) {
         val yp = img.planes[0]
         val up = img.planes[1]
@@ -329,26 +383,59 @@ class DebugRecorder(private val context: Context) {
         val vb = vp.buffer
         val vr = vp.rowStride
         val vps = vp.pixelStride
-        for (j in 0 until ch) {
-            var upos = j * ur
-            var vpos = j * vr
-            val row = (j * 2) * stride
-            for (i in 0 until cw) {
-                val p = argb[row + i * 2]
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
-                val u = (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128)
-                val v = (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128)
-                ub.put(upos, clamp(u).toByte())
-                vb.put(vpos, clamp(v).toByte())
-                upos += ups
-                vpos += vps
+
+        if (ups == 1 && vps == 1) {
+            // I420 平面：U、V 各自独立平面，直接按各自 stride 写
+            for (j in 0 until ch) {
+                var upos = j * ur
+                var vpos = j * vr
+                val row = (j * 2) * stride
+                for (i in 0 until cw) {
+                    val p = argb[row + i * 2]
+                    val r = (p shr 16) and 0xFF
+                    val g = (p shr 8) and 0xFF
+                    val b = p and 0xFF
+                    ub.put(upos, clamp((((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128)).toByte())
+                    vb.put(vpos, clamp((((112 * r - 94 * g - 18 * b + 128) shr 8) + 128)).toByte())
+                    upos += ups
+                    vpos += vps
+                }
+            }
+        } else if (ub === vb) {
+            // 半平面且 U/V 共用同一 buffer：按 U 偶数、V 奇数交错写（NV12）
+            for (j in 0 until ch) {
+                var base = j * ur
+                val row = (j * 2) * stride
+                for (i in 0 until cw) {
+                    val p = argb[row + i * 2]
+                    val r = (p shr 16) and 0xFF
+                    val g = (p shr 8) and 0xFF
+                    val b = p and 0xFF
+                    ub.put(base, clamp((((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128)).toByte())
+                    ub.put(base + 1, clamp((((112 * r - 94 * g - 18 * b + 128) shr 8) + 128)).toByte())
+                    base += 2
+                }
+            }
+        } else {
+            // 半平面且 U/V 是各自切片：按各自 plane 的偏移写
+            for (j in 0 until ch) {
+                var upos = j * ur
+                var vpos = j * vr
+                val row = (j * 2) * stride
+                for (i in 0 until cw) {
+                    val p = argb[row + i * 2]
+                    val r = (p shr 16) and 0xFF
+                    val g = (p shr 8) and 0xFF
+                    val b = p and 0xFF
+                    ub.put(upos, clamp((((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128)).toByte())
+                    vb.put(vpos, clamp((((112 * r - 94 * g - 18 * b + 128) shr 8) + 128)).toByte())
+                    upos += ups
+                    vpos += vps
+                }
             }
         }
     }
 
-    /** stride = 原始帧每行像素数；w/h = 编码尺寸（偶数）。 */
     private fun argbToYuv(argb: IntArray, stride: Int, w: Int, h: Int, fmt: Int): ByteArray {
         val ySize = w * h
         val out = ByteArray(ySize + ySize / 2)
@@ -376,10 +463,8 @@ class DebugRecorder(private val context: Context) {
                     val r = (p shr 16) and 0xFF
                     val g = (p shr 8) and 0xFF
                     val b = p and 0xFF
-                    val u = (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128)
-                    val v = (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128)
-                    out[uv++] = clamp(u).toByte()
-                    out[uv++] = clamp(v).toByte()
+                    out[uv++] = clamp((((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128)).toByte()
+                    out[uv++] = clamp((((112 * r - 94 * g - 18 * b + 128) shr 8) + 128)).toByte()
                     i += 2
                 }
                 j += 2
@@ -396,11 +481,9 @@ class DebugRecorder(private val context: Context) {
                     val r = (p shr 16) and 0xFF
                     val g = (p shr 8) and 0xFF
                     val b = p and 0xFF
-                    val u = (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128)
-                    val v = (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128)
                     val idx = (j / 2) * halfW + (i / 2)
-                    out[uBase + idx] = clamp(u).toByte()
-                    out[vBase + idx] = clamp(v).toByte()
+                    out[uBase + idx] = clamp((((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128)).toByte()
+                    out[vBase + idx] = clamp((((112 * r - 94 * g - 18 * b + 128) shr 8) + 128)).toByte()
                     i += 2
                 }
                 j += 2

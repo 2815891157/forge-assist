@@ -329,7 +329,7 @@ class CaptureService : Service() {
         debugMode = getSharedPreferences(PREF_NAME, MODE_PRIVATE).getBoolean("debugMode", false)
         if (debugMode) {
             stopRecorder()
-            debugRec = DebugRecorder(this).also { it.start() }
+            debugRec = DebugRecorder(this) { msg -> mainHandler.post { toast(msg) } }.also { it.start() }
             toast("调试模式：录制喂给引擎的画面")
         }
         updatePanel()

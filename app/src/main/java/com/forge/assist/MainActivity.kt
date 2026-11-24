@@ -46,7 +46,7 @@ class MainActivity : Activity() {
             setPadding(0, 0, 0, 40)
         }
         val ver = TextView(this).apply {
-            text = "版本 2.1.1-debug"
+            text = "版本 2.1.2-debug"
             textSize = 14f
             gravity = Gravity.CENTER
             setPadding(0, 0, 0, 20)
