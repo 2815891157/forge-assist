@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.view.MotionEvent
 import android.view.View
@@ -17,6 +18,9 @@ import kotlin.math.min
  *  2) 十字标：两条互相垂直的实心长条，中心点完全确定；拖到任意一个锤按钮上。
  *     引擎建议出锤时，点击就打在十字中心（屏幕像素 = 归一化 * 屏幕宽高）。
  *
+ * 顶部常驻「完成框选」按钮：编辑层是全屏窗口，会盖住悬浮控制栏，
+ * 所以这里自带一个出口，点它就退出编辑并保存（避免触控被抢无法关闭）。
+ *
  * 颜色全部用「纯色调试线」色：RoiEngine.isOverlay 会把它们扣掉，
  * 即便窗口排除抓帧失败，也不会被当成目标。
  */
@@ -24,6 +28,7 @@ class BoxEditorView(
     context: Context,
     private val onRoiChanged: (FloatArray) -> Unit,
     private val onCrossChanged: (FloatArray) -> Unit,
+    private val onRequestFinish: () -> Unit,
 ) : View(context) {
 
     var roi: FloatArray = floatArrayOf(0.30f, 0.32f, 0.70f, 0.62f)
@@ -34,6 +39,10 @@ class BoxEditorView(
     private val touchSlop = 6f * density
     private val crossHalf = 34f * density
     private val crossHit = 44f * density
+
+    private val finishW = 190f * density
+    private val finishH = 44f * density
+    private val finishTop = 10f * density
 
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -67,16 +76,31 @@ class BoxEditorView(
         textSize = 13f * density
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
+    private val finishBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xFF2E7D32.toInt()
+    }
+    private val finishText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.WHITE
+        textSize = 16f * density
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    }
+    private val finishRect = RectF()
 
     private enum class Mode { NONE, MOVE, RESIZE, CROSS }
     private var mode = Mode.NONE
     private var corner = -1
-    private var downX = 0f
-    private var downY = 0f
     private var grabDx = 0f
     private var grabDy = 0f
 
     private fun clamp01(v: Float) = if (v < 0f) 0f else if (v > 1f) 1f else v
+
+    private fun layoutFinish(w: Float) {
+        val left = (w - finishW) / 2f
+        finishRect.set(left, finishTop, left + finishW, finishTop + finishH)
+    }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
@@ -101,12 +125,19 @@ class BoxEditorView(
         canvas.drawRect(cx - crossHalf, cy - 4f * density, cx + crossHalf, cy + 4f * density, crossPaint)
         canvas.drawRect(cx - 4f * density, cy - crossHalf, cx + 4f * density, cy + crossHalf, crossPaint)
 
+        // 顶部「完成框选」按钮（编辑层的固定出口）
+        layoutFinish(w)
+        val rr = 10f * density
+        canvas.drawRoundRect(finishRect, rr, rr, finishBg)
+        val ty = finishRect.centerY() - (finishText.descent() + finishText.ascent()) / 2f
+        canvas.drawText("✔ 完成框选", finishRect.centerX(), ty, finishText)
+
         val lines = listOf(
             "拖框：盖住判定条+小球+底部青条；拖四角缩放",
             "拖十字：放到左右任意一个锤按钮中心（点击打在十字中心）",
-            "调好后点悬浮窗「框关」恢复识别",
+            "调好后点顶部「完成框选」或悬浮窗「框关」",
         )
-        var y = 10f * density
+        var y = finishTop + finishH + 22f * density
         for (s in lines) {
             val tw = hintText.measureText(s)
             canvas.drawRect(8f * density, y - 13f * density, 16f * density + tw, y + 4f * density, hintBg)
@@ -126,7 +157,11 @@ class BoxEditorView(
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                downX = x; downY = y
+                layoutFinish(w)
+                if (finishRect.contains(x, y)) {
+                    post { onRequestFinish() }
+                    return true
+                }
                 val x0 = roi[0] * w; val y0 = roi[1] * h
                 val x1 = roi[2] * w; val y1 = roi[3] * h
                 val pts = floatArrayOf(x0, y0, x1, y0, x0, y1, x1, y1)

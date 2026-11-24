@@ -1,0 +1,338 @@
+package com.forge.assist
+
+import android.content.ContentValues
+import android.content.Context
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.media.MediaMuxer
+import android.media.MediaScannerConnection
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
+import android.util.Log
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.max
+
+/**
+ * 调试录制：把「原样喂给引擎」的 ROI 帧逐帧编码成 mp4。
+ * 帧数据就是 RoiEngine.feed 收到的那一份 IntArray(ARGB)，不做缩放/加边/叠加。
+ * 唯一偏差：H.264 的 YUV420 需要偶数宽高，若 ROI 为奇数会最多裁掉 1px。
+ *
+ * 所有编码/封装都在独立 HandlerThread 上串行执行；enqueue 不阻塞采集线程。
+ */
+class DebugRecorder(private val context: Context) {
+
+    companion object {
+        private const val TAG = "DebugRecorder"
+        private const val MIME = "video/avc"
+        private const val FPS = 30
+        private const val IFRAME = 1
+    }
+
+    private var thread: HandlerThread? = null
+    private var handler: Handler? = null
+
+    @Volatile private var active = false
+
+    private var codec: MediaCodec? = null
+    private var muxer: MediaMuxer? = null
+    private var trackIndex = -1
+    private var muxerStarted = false
+    private var encW = 0
+    private var encH = 0
+    private var colorFormat = 0
+    private var firstPtsUs = -1L
+    private var pfd: ParcelFileDescriptor? = null
+    private var pendingUri: Uri? = null
+    private var outFile: File? = null
+    private var frames = 0
+
+    fun start() {
+        stop()
+        active = true
+        val t = HandlerThread("DebugRecorder").also { it.start() }
+        thread = t
+        handler = Handler(t.looper)
+        Log.i(TAG, "start")
+    }
+
+    fun isActive() = active
+
+    /** argb 必须与喂给引擎的是同一份数据；调用后请勿再修改它。 */
+    fun enqueue(argb: IntArray, w: Int, h: Int, ptsUs: Long) {
+        if (!active || w < 2 || h < 2) return
+        val hd = handler ?: return
+        hd.post {
+            try {
+                encodeFrame(argb, w, h, ptsUs)
+            } catch (t: Throwable) {
+                Log.w(TAG, "encodeFrame failed", t)
+            }
+        }
+    }
+
+    fun stop() {
+        active = false
+        val hd = handler
+        val t = thread
+        handler = null
+        thread = null
+        if (hd != null && t != null) {
+            hd.post { finish(t) }
+        } else {
+            finish(t)
+        }
+    }
+
+    // ---------------- 编码线程内 ----------------
+
+    private fun encodeFrame(argb: IntArray, w: Int, h: Int, ptsUs: Long) {
+        if (codec == null) {
+            if (!initEncoder(w, h)) return
+        }
+        val c = codec ?: return
+        if (w < encW || h < encH) return
+
+        val inIdx = c.dequeueInputBuffer(10_000)
+        if (inIdx < 0) return
+        val buf = c.getInputBuffer(inIdx) ?: return
+        // 原始帧步长是 w；编码尺寸可能因偶数化少 1px
+        val yuv = argbToYuv(argb, w, encW, encH, colorFormat)
+        buf.clear()
+        buf.put(yuv)
+
+        val pts = if (firstPtsUs < 0L) { firstPtsUs = ptsUs; 0L } else max(0L, ptsUs - firstPtsUs)
+        c.queueInputBuffer(inIdx, 0, yuv.size, pts, 0)
+        frames++
+        drain(c, false)
+    }
+
+    private fun initEncoder(w: Int, h: Int): Boolean {
+        val ew = w and 0xFFFFFFFE
+        val eh = h and 0xFFFFFFFE
+        if (ew < 2 || eh < 2) return false
+        encW = ew; encH = eh
+
+        val c = try { MediaCodec.createEncoderByType(MIME) } catch (t: Throwable) {
+            Log.w(TAG, "createEncoder failed", t); return false
+        }
+        val fmts = try {
+            c.codecInfo.getCapabilitiesForType(MIME).colorFormats.toSet()
+        } catch (t: Throwable) { emptySet<Int>() }
+        colorFormat = when {
+            fmts.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar) ->
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
+            fmts.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar) ->
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
+            else -> MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+        }
+
+        val format = MediaFormat.createVideoFormat(MIME, ew, eh).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFormat)
+            setInteger(MediaFormat.KEY_BIT_RATE, max(2_000_000, ew * eh * 4))
+            setInteger(MediaFormat.KEY_FRAME_RATE, FPS)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, IFRAME)
+        }
+        try {
+            c.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            c.start()
+        } catch (t: Throwable) {
+            Log.w(TAG, "configure/start failed", t)
+            try { c.release() } catch (_: Throwable) {}
+            return false
+        }
+        if (!createMuxer()) {
+            try { c.stop(); c.release() } catch (_: Throwable) {}
+            return false
+        }
+        codec = c
+        Log.i(TAG, "encoder ${ew}x${eh} color=$colorFormat")
+        return true
+    }
+
+    private fun drain(c: MediaCodec, eos: Boolean) {
+        val info = MediaCodec.BufferInfo()
+        var guard = 0
+        while (guard++ < 1000) {
+            val outIdx = try { c.dequeueOutputBuffer(info, if (eos) 10_000 else 0) } catch (t: Throwable) {
+                Log.w(TAG, "dequeueOutput failed", t); break
+            }
+            when {
+                outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                    if (!eos) break
+                }
+                outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    val m = muxer ?: continue
+                    if (!muxerStarted) {
+                        trackIndex = m.addTrack(c.outputFormat)
+                        m.start()
+                        muxerStarted = true
+                    }
+                }
+                outIdx >= 0 -> {
+                    val buf = c.getOutputBuffer(outIdx)
+                    if (buf != null && info.size > 0 && muxerStarted && trackIndex >= 0) {
+                        buf.position(info.offset)
+                        buf.limit(info.offset + info.size)
+                        try { muxer?.writeSampleData(trackIndex, buf, info) } catch (t: Throwable) {
+                            Log.w(TAG, "writeSampleData failed", t)
+                        }
+                    }
+                    c.releaseOutputBuffer(outIdx, false)
+                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
+                }
+            }
+        }
+    }
+
+    private fun finish(t: HandlerThread?) {
+        try {
+            val c = codec
+            if (c != null) {
+                try {
+                    val inIdx = c.dequeueInputBuffer(10_000)
+                    if (inIdx >= 0) c.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                } catch (_: Throwable) {}
+                drain(c, true)
+                try { c.stop() } catch (_: Throwable) {}
+                try { c.release() } catch (_: Throwable) {}
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "finish codec failed", t)
+        }
+        codec = null
+        releaseMuxer()
+        finalizeOutput()
+        Log.i(TAG, "saved frames=$frames")
+        try { t?.quitSafely() } catch (_: Throwable) {}
+    }
+
+    private fun createMuxer(): Boolean {
+        val name = "forge_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".mp4"
+        return try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Video.Media.DISPLAY_NAME, name)
+                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/ForgeAssist")
+                    put(MediaStore.Video.Media.IS_PENDING, 1)
+                }
+                val resolver = context.contentResolver
+                val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return false
+                val p = resolver.openFileDescriptor(uri, "w") ?: return false
+                pendingUri = uri; pfd = p
+                muxer = MediaMuxer(p.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                true
+            } else {
+                @Suppress("DEPRECATION")
+                val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "ForgeAssist")
+                if (!dir.exists()) dir.mkdirs()
+                val f = File(dir, name)
+                outFile = f
+                muxer = MediaMuxer(f.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                true
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "createMuxer failed", t)
+            false
+        }
+    }
+
+    private fun releaseMuxer() {
+        try { if (muxerStarted) muxer?.stop() } catch (t: Throwable) { Log.w(TAG, "muxer stop failed", t) }
+        try { muxer?.release() } catch (_: Throwable) {}
+        muxer = null; muxerStarted = false; trackIndex = -1
+    }
+
+    private fun finalizeOutput() {
+        val uri = pendingUri
+        if (uri != null) {
+            try {
+                val values = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
+                context.contentResolver.update(uri, values, null, null)
+            } catch (t: Throwable) { Log.w(TAG, "finalize MediaStore failed", t) }
+        }
+        try { pfd?.close() } catch (_: Throwable) {}
+        pfd = null; pendingUri = null
+        val f = outFile
+        if (f != null) {
+            try {
+                MediaScannerConnection.scanFile(context, arrayOf(f.absolutePath), arrayOf("video/mp4"), null)
+            } catch (_: Throwable) {}
+        }
+        outFile = null
+    }
+
+    // ---------------- ARGB -> YUV420 ----------------
+
+    private fun clamp(v: Int) = if (v < 0) 0 else if (v > 255) 255 else v
+
+    /** stride = 原始帧每行像素数；w/h = 编码尺寸（偶数）。 */
+    private fun argbToYuv(argb: IntArray, stride: Int, w: Int, h: Int, fmt: Int): ByteArray {
+        val ySize = w * h
+        val out = ByteArray(ySize + ySize / 2)
+        var yIdx = 0
+        for (j in 0 until h) {
+            val row = j * stride
+            for (i in 0 until w) {
+                val p = argb[row + i]
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                val b = p and 0xFF
+                val y = (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16)
+                out[yIdx++] = clamp(y).toByte()
+            }
+        }
+        val isNv12 = fmt == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar ||
+            fmt == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+        if (isNv12) {
+            var uv = ySize
+            var j = 0
+            while (j < h) {
+                var i = 0
+                while (i < w) {
+                    val p = argb[j * stride + i]
+                    val r = (p shr 16) and 0xFF
+                    val g = (p shr 8) and 0xFF
+                    val b = p and 0xFF
+                    val u = (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128)
+                    val v = (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128)
+                    out[uv++] = clamp(u).toByte()
+                    out[uv++] = clamp(v).toByte()
+                    i += 2
+                }
+                j += 2
+            }
+        } else {
+            val uBase = ySize
+            val vBase = ySize + ySize / 4
+            val halfW = w / 2
+            var j = 0
+            while (j < h) {
+                var i = 0
+                while (i < w) {
+                    val p = argb[j * stride + i]
+                    val r = (p shr 16) and 0xFF
+                    val g = (p shr 8) and 0xFF
+                    val b = p and 0xFF
+                    val u = (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128)
+                    val v = (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128)
+                    val idx = (j / 2) * halfW + (i / 2)
+                    out[uBase + idx] = clamp(u).toByte()
+                    out[vBase + idx] = clamp(v).toByte()
+                    i += 2
+                }
+                j += 2
+            }
+        }
+        return out
+    }
+}

@@ -98,6 +98,10 @@ class CaptureService : Service() {
     private var cross = floatArrayOf(0.50f, 0.86f)
     @Volatile private var boxEditing = false
 
+    private var debugMode = false
+    private var debugRec: DebugRecorder? = null
+    private var runStartMs = 0L
+
     private var projection: MediaProjection? = null
     private var mpCallback: MediaProjection.Callback? = null
     private var imageReader: ImageReader? = null
@@ -278,6 +282,18 @@ class CaptureService : Service() {
         try { wm?.removeViewImmediate(v) } catch (_: Throwable) {}
     }
 
+    /** 编辑层是全屏窗口，会盖住控制栏；把控制栏重新加一遍即可回到最上层。 */
+    private fun bringPanelToFront() {
+        val v = panel ?: return
+        val lp = panelParams ?: return
+        try {
+            wm?.removeViewImmediate(v)
+            wm?.addView(v, lp)
+        } catch (t: Throwable) {
+            Log.w(TAG, "bringPanelToFront failed", t)
+        }
+    }
+
     private fun updatePanel() {
         panel?.setRunning(running)
         panel?.setStatus(statusText)
@@ -309,8 +325,15 @@ class CaptureService : Service() {
         if (p == null) { requestCapturePermission(); return }
         ensureProjectionForeground()
         running = true
+        runStartMs = SystemClock.elapsedRealtime()
+        debugMode = getSharedPreferences(PREF_NAME, MODE_PRIVATE).getBoolean("debugMode", false)
+        if (debugMode) {
+            stopRecorder()
+            debugRec = DebugRecorder(this).also { it.start() }
+            toast("调试模式：录制喂给引擎的画面")
+        }
         updatePanel()
-        setStatus("启动中…")
+        setStatus(if (debugMode) "启动中…（调试录制）" else "启动中…")
         captureHandler.post { doStartCapture(p) }
     }
 
@@ -320,13 +343,21 @@ class CaptureService : Service() {
         inFlight.set(false)
         captureHandler.post { releaseCapture() }
         removeDrawOverlayNow()
+        stopRecorder()
         setStatus("已暂停（点开始继续）")
         updatePanel()
+    }
+
+    private fun stopRecorder() {
+        val r = debugRec
+        debugRec = null
+        try { r?.stop() } catch (t: Throwable) { Log.w(TAG, "stopRecorder failed", t) }
     }
 
     private fun shutdownAll(reason: String) {
         running = false
         inFlight.set(false)
+        stopRecorder()
         clearPending()
         captureHandler.post { releaseCapture() }
         mainHandler.post {
@@ -505,7 +536,12 @@ class CaptureService : Service() {
             val px = extractRgba(img, w, h) ?: return
             if (boxEditing) return
             val c = cropRoi(px, w, h) ?: return
-            val r = engine.feed(c.data, c.w, c.h, SystemClock.elapsedRealtime())
+            val now = SystemClock.elapsedRealtime()
+            val r = engine.feed(c.data, c.w, c.h, now)
+            // 调试录制：喂给引擎的就是这一份 c.data（同一对象、同尺寸），原样入队
+            if (debugMode && c.data.isNotEmpty()) {
+                debugRec?.enqueue(c.data, c.w, c.h, (now - runStartMs) * 1000L)
+            }
             mainHandler.post {
                 if (running) { showResult(r); maybeUpdateFrameStatus(r) }
             }
@@ -659,7 +695,8 @@ class CaptureService : Service() {
         if (boxEditing) {
             removeDrawOverlayNow()
             addBoxEditor()
-            setStatus("编辑中：拖框盖住判定条+小球+青条，拖十字到锤按钮，再点框关")
+            bringPanelToFront()
+            setStatus("编辑中：拖框盖住判定条+小球+青条，拖十字到锤按钮，再点「完成」/框关")
         } else {
             removeBoxEditor()
             saveRoiPrefs()
@@ -677,6 +714,7 @@ class CaptureService : Service() {
             val v = BoxEditorView(this,
                 onRoiChanged = { r -> roi = r; saveRoiPrefs() },
                 onCrossChanged = { c -> cross = c; saveRoiPrefs() },
+                onRequestFinish = { if (boxEditing) toggleBox() },
             ).apply { roi = this@CaptureService.roi.copyOf(); cross = this@CaptureService.cross.copyOf() }
             val lp = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,

@@ -13,11 +13,19 @@ import android.provider.Settings
 import android.view.Gravity
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 
 class MainActivity : Activity() {
     private lateinit var statusText: TextView
+    private lateinit var swDebug: Switch
+
+    private val prefName = CaptureService.PREF_NAME
+    private val prefDebug = "debugMode"
+
+    private val isDebugOn: Boolean
+        get() = getSharedPreferences(prefName, MODE_PRIVATE).getBoolean(prefDebug, false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -38,13 +46,24 @@ class MainActivity : Activity() {
             setPadding(0, 0, 0, 40)
         }
         val ver = TextView(this).apply {
-            text = "版本 2.0-roi"
+            text = "版本 2.1-debug"
             textSize = 14f
             gravity = Gravity.CENTER
             setPadding(0, 0, 0, 20)
         }
+        swDebug = Switch(this).apply {
+            text = "调试模式：把喂给引擎的画面录成视频"
+            textSize = 16f
+            isChecked = isDebugOn
+        }
+        val dbgHint = TextView(this).apply {
+            text = "开启后，从「开始运行」到「结束运行」，把每一帧原样喂给引擎的 ROI 图像录成 mp4，存到相册 Movies/ForgeAssist。"
+            textSize = 12f
+            setPadding(0, 6, 0, 10)
+        }
         val btnA11y = Button(this).apply { text = "1. 开启无障碍权限" }
         val btnOverlay = Button(this).apply { text = "2. 开启悬浮窗权限" }
+        val btnNotif = Button(this).apply { text = "开启通知权限（可选）" }
         val btnStart = Button(this).apply { text = "启动" }
         fun lp() = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
@@ -53,11 +72,17 @@ class MainActivity : Activity() {
         root.addView(title)
         root.addView(ver)
         root.addView(statusText)
+        root.addView(swDebug, lp())
+        root.addView(dbgHint)
         root.addView(btnA11y, lp())
         root.addView(btnOverlay, lp())
+        root.addView(btnNotif, lp())
         root.addView(btnStart, lp())
         setContentView(root)
 
+        swDebug.setOnCheckedChangeListener { _, checked ->
+            getSharedPreferences(prefName, MODE_PRIVATE).edit().putBoolean(prefDebug, checked).apply()
+        }
         btnA11y.setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         btnOverlay.setOnClickListener {
             startActivity(
@@ -67,7 +92,10 @@ class MainActivity : Activity() {
                 )
             )
         }
+        btnNotif.setOnClickListener { requestNotificationPermission() }
         btnStart.setOnClickListener { startAssist() }
+
+        requestNotificationPermission()
     }
 
     override fun onResume() {
@@ -81,6 +109,7 @@ class MainActivity : Activity() {
         statusText.text =
             "无障碍权限：${if (a11y) "已开启" else "未开启"}\n" +
             "悬浮窗权限：${if (ov) "已开启" else "未开启"}\n" +
+            "调试模式：${if (isDebugOn) "开（录喂给引擎的画面）" else "关"}\n" +
             "截图权限：点击悬浮球播放后授权"
     }
 
@@ -103,6 +132,26 @@ class MainActivity : Activity() {
         } catch (e: Exception) { false }
     }
 
+    private fun granted(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
+
+    private fun requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= 33 && !granted(android.Manifest.permission.POST_NOTIFICATIONS)) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 3002)
+        }
+    }
+
+    /** 调试模式需要把视频写进相册：低版本要写外部存储，33+ 申请媒体读取（保存本身走 MediaStore 不需额外权限）。 */
+    private fun mediaPermsNeeded(): List<String> {
+        if (!isDebugOn) return emptyList()
+        val list = ArrayList<String>()
+        if (Build.VERSION.SDK_INT >= 33) {
+            if (!granted(android.Manifest.permission.READ_MEDIA_VIDEO)) list.add(android.Manifest.permission.READ_MEDIA_VIDEO)
+        } else if (Build.VERSION.SDK_INT < 29) {
+            if (!granted(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)) list.add(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
+        return list
+    }
+
     private fun startAssist() {
         if (!isAccessibilityEnabled()) {
             Toast.makeText(this, "请先开启无障碍权限", Toast.LENGTH_SHORT).show()
@@ -112,11 +161,13 @@ class MainActivity : Activity() {
             Toast.makeText(this, "请先开启悬浮窗权限", Toast.LENGTH_SHORT).show()
             return
         }
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 3001)
+        val need = ArrayList<String>()
+        if (Build.VERSION.SDK_INT >= 33 && !granted(android.Manifest.permission.POST_NOTIFICATIONS)) {
+            need.add(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+        need.addAll(mediaPermsNeeded())
+        if (need.isNotEmpty()) {
+            requestPermissions(need.toTypedArray(), 3001)
             return
         }
         startServiceAndExit()
