@@ -11,19 +11,19 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.abs
 
-/**
- * 悬浮控制：小球样式的开始/暂停 + 关闭按钮，创建逻辑按连点器简化。
- */
+/** 悬浮控制：开始/暂停、框位编辑、时间条标定、关闭；整条可拖动。 */
 class ControlPanel(
     context: Context,
     private val onToggle: () -> Unit,
     private val onClose: () -> Unit,
-    private val onDrawToggle: () -> Unit
+    private val onBoxToggle: () -> Unit,
+    private val onCalibrate: () -> Unit,
 ) : LinearLayout(context) {
 
     private val ball: TextView
     private val close: TextView
-    private val drawBtn: TextView
+    private val boxBtn: TextView
+    private val calBtn: TextView
     private val status: TextView
 
     private val density = resources.displayMetrics.density
@@ -38,14 +38,11 @@ class ControlPanel(
         val lp = layoutParams as? WindowManager.LayoutParams ?: return@OnTouchListener false
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                startX = lp.x
-                startY = lp.y
-                downRawX = ev.rawX
-                downRawY = ev.rawY
+                startX = lp.x; startY = lp.y
+                downRawX = ev.rawX; downRawY = ev.rawY
                 dragging = false
                 true
             }
-
             MotionEvent.ACTION_MOVE -> {
                 val dx = ev.rawX - downRawX
                 val dy = ev.rawY - downRawY
@@ -61,7 +58,6 @@ class ControlPanel(
                 }
                 true
             }
-
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> true
             else -> false
         }
@@ -77,8 +73,9 @@ class ControlPanel(
         }
 
         ball = circleButton("▶", 44) { onToggle() }
-        close = circleButton("✕", 36) { onClose() }
-        drawBtn = circleButton("框", 36) { onDrawToggle() }.apply { textSize = 11f }
+        calBtn = circleButton("标", 34) { onCalibrate() }.apply { textSize = 12f }
+        boxBtn = circleButton("框开", 40) { onBoxToggle() }.apply { textSize = 11f }
+        close = circleButton("✕", 34) { onClose() }
         status = TextView(context).apply {
             text = "未开始"
             setTextColor(Color.WHITE)
@@ -89,7 +86,8 @@ class ControlPanel(
 
         addView(ball)
         addView(status)
-        addView(drawBtn)
+        addView(calBtn)
+        addView(boxBtn)
         addView(close)
         status.setOnTouchListener(dragListener)
         ball.setOnLongClickListener { onClose(); true }
@@ -104,9 +102,9 @@ class ControlPanel(
         status.setTextColor(if (error) Color.parseColor("#FF8A80") else Color.WHITE)
     }
 
-    fun setDrawEnabled(enabled: Boolean) {
-        drawBtn.text = if (enabled) "框开" else "框"
-        drawBtn.setTextColor(if (enabled) Color.parseColor("#80CBC4") else Color.WHITE)
+    fun setBoxEnabled(editing: Boolean) {
+        boxBtn.text = if (editing) "框关" else "框开"
+        boxBtn.setTextColor(if (editing) Color.parseColor("#80CBC4") else Color.WHITE)
     }
 
     private fun circleButton(label: String, sizeDp: Int, action: () -> Unit): TextView =

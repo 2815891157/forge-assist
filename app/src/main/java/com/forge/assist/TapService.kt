@@ -50,7 +50,7 @@ class TapService : AccessibilityService() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var drawView: DrawOverlay? = null
+    private var drawView: RoiDrawOverlay? = null
     private var drawWm: WindowManager? = null
     private var scaleX = 1f
     private var scaleY = 1f
@@ -92,27 +92,20 @@ class TapService : AccessibilityService() {
     }
 
     /** 显示/更新绘制层 */
-    fun showDraw(sx: Float, sy: Float) {
-        runOnMain { showDrawInternal(sx, sy) }
+    fun showDraw(roi: FloatArray) {
+        runOnMain { showDrawInternal(roi) }
     }
 
-    /** 屏幕旋转后图像缩放比变了，只需要更新缩放，不必重建窗口 */
+    /** 屏幕旋转后只更新窗口缩放（ROI 本身是归一化的，无需重算） */
     fun updateScale(sx: Float, sy: Float) {
-        runOnMain {
-            scaleX = sx
-            scaleY = sy
-            drawView?.let {
-                it.imgScaleX = sx
-                it.imgScaleY = sy
-                it.invalidate()
-            }
-        }
+        runOnMain { scaleX = sx; scaleY = sy }
     }
 
-    fun updateDraw(r: ForgeDetector.FrameResult) {
+    fun updateDraw(r: RoiEngine.Result, roi: FloatArray) {
         runOnMain {
             drawView?.let {
                 it.result = r
+                it.roi = roi.copyOf()
                 it.invalidate()
             }
         }
@@ -122,22 +115,17 @@ class TapService : AccessibilityService() {
         runOnMain { hideDrawInternal() }
     }
 
-    private fun showDrawInternal(sx: Float, sy: Float) {
-        scaleX = sx
-        scaleY = sy
+    private fun showDrawInternal(roi: FloatArray) {
         val existing = drawView
         if (existing != null && drawWm != null) {
-            // 已挂载：只更新缩放，不重建（旧版每次 hide+add，开始识别时闪一下）
-            existing.imgScaleX = sx
-            existing.imgScaleY = sy
+            existing.roi = roi.copyOf()
             existing.invalidate()
             return
         }
         try {
             val wm = getSystemService(WINDOW_SERVICE) as WindowManager
-            val view = DrawOverlay(this).apply {
-                imgScaleX = sx
-                imgScaleY = sy
+            val view = RoiDrawOverlay(this).apply {
+                this.roi = roi.copyOf()
             }
             var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or

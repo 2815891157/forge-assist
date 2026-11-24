@@ -47,6 +47,8 @@ class CaptureService : Service() {
         const val CHANNEL_ID = "forge_assist"
         const val NOTI_ID = 1001
         const val OVERLAY_ALPHA = 0.79f
+        const val LEAD_MS = 71L
+        const val PREF_NAME = "forge_roi"
 
         @Volatile var instance: CaptureService? = null
         @Volatile var pendingProjection: MediaProjection? = null
@@ -76,15 +78,25 @@ class CaptureService : Service() {
     private var wm: WindowManager? = null
     private var panel: ControlPanel? = null
     private var panelParams: WindowManager.LayoutParams? = null
-    private var serviceDraw: DrawOverlay? = null
+    private var serviceDraw: RoiDrawOverlay? = null
     private var serviceDrawParams: WindowManager.LayoutParams? = null
+    private var editorView: BoxEditorView? = null
+    private var editorParams: WindowManager.LayoutParams? = null
 
     @Volatile var running = false
         private set
     private val inFlight = AtomicBoolean(false)
-    private var detector = ForgeDetector()
     private val source = ArraySource()
     private var rgbaBuf: IntArray? = null
+    private var frameW = 0
+    private var frameH = 0
+
+    // 框选引擎：只吃用户框内像素。roi/cross 全部归一化，十字中心即点击点。
+    private var barNominal = 0.52f
+    private var engine = RoiEngine(barNominal)
+    private var roi = floatArrayOf(0.30f, 0.32f, 0.70f, 0.62f)
+    private var cross = floatArrayOf(0.50f, 0.86f)
+    @Volatile private var boxEditing = false
 
     private var projection: MediaProjection? = null
     private var mpCallback: MediaProjection.Callback? = null
@@ -118,6 +130,7 @@ class CaptureService : Service() {
         captureThread.start()
         captureHandler = Handler(captureThread.looper)
         instance = this
+        loadRoiPrefs()
         createChannel()
         ensureControlForeground()
         addPanel()
@@ -130,7 +143,7 @@ class CaptureService : Service() {
         when (intent?.action) {
             ACTION_TOGGLE -> toggleEngine()
             ACTION_STOP -> shutdownAll("已停止")
-            ACTION_TOGGLE_DRAW -> toggleDraw()
+            ACTION_TOGGLE_DRAW -> toggleBox()
             ACTION_SELF_CHECK -> selfCheck()
             ACTION_PERMISSION_DENIED -> onCaptureDenied()
             ACTION_ACTIVATE -> {
@@ -234,7 +247,11 @@ class CaptureService : Service() {
         try {
             val w = wm ?: (getSystemService(WINDOW_SERVICE) as WindowManager).also { wm = it }
             refreshMetrics()
-            val p = ControlPanel(this, onToggle = { toggleEngine() }, onClose = { shutdownAll("已关闭") }, onDrawToggle = { toggleDraw() })
+            val p = ControlPanel(this,
+                onToggle = { toggleEngine() },
+                onClose = { shutdownAll("已关闭") },
+                onBoxToggle = { toggleBox() },
+                onCalibrate = { calibrateBar() })
             val lp = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -264,7 +281,7 @@ class CaptureService : Service() {
     private fun updatePanel() {
         panel?.setRunning(running)
         panel?.setStatus(statusText)
-        panel?.setDrawEnabled(drawEnabled)
+        panel?.setBoxEnabled(boxEditing)
     }
 
     private fun setStatus(msg: String, error: Boolean = false) {
@@ -313,6 +330,7 @@ class CaptureService : Service() {
         clearPending()
         captureHandler.post { releaseCapture() }
         mainHandler.post {
+            removeBoxEditor()
             removeDrawOverlayNow()
             releaseProjection()
             removePanel()
@@ -463,19 +481,36 @@ class CaptureService : Service() {
         imageReader = null
     }
 
+    private class Crop(val data: IntArray, val w: Int, val h: Int)
+
+    /** 只把用户框内的像素交给引擎，其余画面一律不看。 */
+    private fun cropRoi(px: IntArray, w: Int, h: Int): Crop? {
+        val x0 = (roi[0] * w).toInt().coerceIn(0, w - 2)
+        val y0 = (roi[1] * h).toInt().coerceIn(0, h - 2)
+        val x1 = (roi[2] * w).toInt().coerceIn(x0 + 2, w)
+        val y1 = (roi[3] * h).toInt().coerceIn(y0 + 2, h)
+        val bw = x1 - x0; val bh = y1 - y0
+        val data = IntArray(bw * bh)
+        for (y in 0 until bh) System.arraycopy(px, (y0 + y) * w + x0, data, y * bw, bw)
+        return Crop(data, bw, bh)
+    }
+
     private fun processImage(reader: ImageReader) {
         if (!running) return
         val img = try { reader.acquireLatestImage() } catch (_: Throwable) { null } ?: return
         try {
             if (!running) return
             val w = img.width; val h = img.height
+            frameW = w; frameH = h
             val px = extractRgba(img, w, h) ?: return
-            source.w = w; source.h = h; source.pixels = px
-            val r = detector.update(source, SystemClock.elapsedRealtime())
+            if (boxEditing) return
+            val c = cropRoi(px, w, h) ?: return
+            val r = engine.feed(c.data, c.w, c.h, SystemClock.elapsedRealtime())
             mainHandler.post {
                 if (running) { showResult(r); maybeUpdateFrameStatus(r) }
             }
-            if (running && r.tap) requestTap(r)
+            // 引擎只建议「点不点」，落点永远在用户放的十字中心
+            if (running && RoiEngine.shouldTap(r, LEAD_MS)) requestTapAtCross()
         } catch (t: Throwable) {
             Log.w(TAG, "processImage failed", t)
         } finally {
@@ -483,23 +518,24 @@ class CaptureService : Service() {
         }
     }
 
-    private fun maybeUpdateFrameStatus(r: ForgeDetector.FrameResult) {
+    private fun maybeUpdateFrameStatus(r: RoiEngine.Result) {
         val now = SystemClock.elapsedRealtime()
         if (now - lastFrameStatusAt < 800L) return
         lastFrameStatusAt = now
-        val msg = if (r.calibrated) "识别中 · 已锁定" else "识别中 · 未锁定（${r.reason.ifBlank { "not-calibrated" }}）"
+        val msg = when {
+            r.hold -> "用户选卡中 · 引擎待机"
+            !r.ok -> "识别中 · 未量到判定条"
+            else -> "识别中 · 填充 ${String.format("%.2f", r.barFill)}"
+        }
         if (msg != lastFrameStatus) { lastFrameStatus = msg; statusText = msg; panel?.setStatus(msg) }
-        if (!r.calibrated) {
-            if (unlockSince == 0L) unlockSince = now
-            else if (now - unlockSince > 6000L && !unlockAlarmSent) { unlockAlarmSent = true; setStatus("运行中但未识别到锻造条", true) }
-        } else { unlockSince = 0L; unlockAlarmSent = false }
     }
 
-    private fun requestTap(r: ForgeDetector.FrameResult) {
+    /** 点击点 = 用户十字标的中心（屏幕像素），与引擎输出坐标无关。 */
+    private fun requestTapAtCross() {
         if (!running) return
         if (!inFlight.compareAndSet(false, true)) return
-        val x = r.tapX * scaleX
-        val y = r.tapY * scaleY
+        val x = cross[0] * screenW
+        val y = cross[1] * screenH
         val expiry = Runnable { inFlight.set(false) }
         mainHandler.postDelayed(expiry, 160)
         mainHandler.post {
@@ -507,6 +543,51 @@ class CaptureService : Service() {
             if (svc == null || !running) { mainHandler.removeCallbacks(expiry); inFlight.set(false); return@post }
             svc.tap(x, y) { mainHandler.removeCallbacks(expiry); inFlight.set(false) }
         }
+    }
+
+    // ---------------- 框位 / 标定 的持久化 ----------------
+
+    private fun loadRoiPrefs() {
+        try {
+            val p = getSharedPreferences(PREF_NAME, MODE_PRIVATE)
+            parseFloats(p.getString("roi", ""), 4)?.let { roi = it }
+            parseFloats(p.getString("cross", ""), 2)?.let { cross = it }
+            barNominal = p.getFloat("barNominal", barNominal)
+            engine = RoiEngine(barNominal)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun saveRoiPrefs() {
+        try {
+            getSharedPreferences(PREF_NAME, MODE_PRIVATE).edit()
+                .putString("roi", roi.joinToString(","))
+                .putString("cross", cross.joinToString(","))
+                .putFloat("barNominal", barNominal)
+                .apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun parseFloats(s: String?, n: Int): FloatArray? {
+        if (s.isNullOrBlank()) return null
+        val a = s.split(',').mapNotNull { it.toFloatOrNull() }
+        return if (a.size == n) FloatArray(n) { a[it] } else null
+    }
+
+    /** 「标」按钮：当前框内应是满宽青色时间条，量一次 barNominal 并持久化。 */
+    private fun calibrateBar() {
+        val px = rgbaBuf
+        val w = frameW
+        val h = frameH
+        if (px == null || w < 8 || h < 8) { toast("还没有画面，先开始识别"); return }
+        val c = cropRoi(px, w, h) ?: return
+        val v = RoiEngine.measureBarNominal(c.data, c.w, c.h)
+        if (v <= 0f) { toast("框内没量到青条，调整框后再标"); return }
+        barNominal = v
+        engine = RoiEngine(barNominal)
+        saveRoiPrefs()
+        toast("标定完成 barNominal=${String.format("%.3f", v)}")
     }
 
     private fun extractRgba(img: Image, w: Int, h: Int): IntArray? {
@@ -570,31 +651,78 @@ class CaptureService : Service() {
         }
     }
 
-    // ================= 绘制层 =================
+    // ================= 框位编辑 + 绘制层 =================
 
-    private fun toggleDraw() {
-        drawEnabled = !drawEnabled
-        applyDrawVisibility()
+    /** 「框」按钮：切换「用户拖框模式」与「识别运行模式」。不碰 running/悬浮球暂停。 */
+    private fun toggleBox() {
+        boxEditing = !boxEditing
+        if (boxEditing) {
+            removeDrawOverlayNow()
+            addBoxEditor()
+            setStatus("编辑中：拖框盖住判定条+小球+青条，拖十字到锤按钮，再点框关")
+        } else {
+            removeBoxEditor()
+            saveRoiPrefs()
+            engine.reset()
+            applyDrawVisibility()
+            setStatus("框位已保存，识别恢复")
+        }
         updatePanel()
-        toast(if (drawEnabled) "已开启识别框" else "已关闭识别框")
+    }
+
+    private fun addBoxEditor() {
+        if (editorView != null) return
+        try {
+            val w = wm ?: (getSystemService(WINDOW_SERVICE) as WindowManager).also { wm = it }
+            val v = BoxEditorView(this,
+                onRoiChanged = { r -> roi = r; saveRoiPrefs() },
+                onCrossChanged = { c -> cross = c; saveRoiPrefs() },
+            ).apply { roi = this@CaptureService.roi.copyOf(); cross = this@CaptureService.cross.copyOf() }
+            val lp = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            )
+            lp.gravity = Gravity.TOP or Gravity.START
+            excludeFromCapture(lp)
+            w.addView(v, lp)
+            editorView = v; editorParams = lp
+        } catch (t: Throwable) {
+            Log.w(TAG, "addBoxEditor failed", t)
+            toast("框位编辑层创建失败：" + (t.message ?: ""))
+        }
+    }
+
+    private fun removeBoxEditor() {
+        val v = editorView ?: return
+        editorView = null; editorParams = null
+        try { wm?.removeViewImmediate(v) } catch (_: Throwable) {}
     }
 
     private fun applyDrawVisibility() {
-        if (!running || !drawEnabled) { removeDrawOverlayNow(); return }
+        if (!running || boxEditing) { removeDrawOverlayNow(); return }
         val tap = TapService.instance
-        if (tap != null) tap.showDraw(scaleX, scaleY) else addServiceDrawOverlay()
+        if (tap != null) tap.showDraw(roi) else addServiceDrawOverlay()
     }
 
-    private fun showResult(r: ForgeDetector.FrameResult) {
-        TapService.instance?.updateDraw(r)
-        serviceDraw?.let { it.result = r; it.invalidate() }
+    private fun showResult(r: RoiEngine.Result) {
+        TapService.instance?.updateDraw(r, roi)
+        serviceDraw?.let {
+            it.result = r
+            it.roi = roi.copyOf()
+            it.invalidate()
+        }
     }
 
     private fun addServiceDrawOverlay() {
         if (serviceDraw != null) return
         try {
             val w = wm ?: (getSystemService(WINDOW_SERVICE) as WindowManager).also { wm = it }
-            val v = DrawOverlay(this).apply { imgScaleX = scaleX; imgScaleY = scaleY }
+            val v = RoiDrawOverlay(this).apply { roi = this@CaptureService.roi.copyOf() }
             val lp = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
