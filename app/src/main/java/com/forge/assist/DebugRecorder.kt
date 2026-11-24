@@ -116,8 +116,8 @@ class DebugRecorder(private val context: Context) {
     }
 
     private fun initEncoder(w: Int, h: Int): Boolean {
-        val ew = w and 0xFFFFFFFE
-        val eh = h and 0xFFFFFFFE
+        val ew = w and -2
+        val eh = h and -2
         if (ew < 2 || eh < 2) return false
         encW = ew; encH = eh
 
