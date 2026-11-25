@@ -58,6 +58,9 @@ jobs:
               --title "forge-assist debug (自动构建)" \
               --notes "commit $SHA"
           fi
+          # 直链固定不变，靠 notes 标明这一版对应哪次编译，避免下到旧包不自知。
+          gh release edit "$TAG" \
+            --notes "commit $SHA · $(date -u +%Y-%m-%dT%H:%M:%SZ) · 每次编译自动覆盖本 asset" || true
           URL="https://github.com/$REPO/releases/download/$TAG/forge-assist-debug.apk"
           echo "DOWNLOAD_URL=$URL"
           echo "DOWNLOAD_URL=$URL" >> "$GITHUB_STEP_SUMMARY"
