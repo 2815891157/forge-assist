@@ -10,6 +10,9 @@ on:
       - 'gradle.properties'
       - '.github/workflows/build.yml'
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -36,3 +39,25 @@ jobs:
           name: forge-assist-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+      # 固定 tag，每次编译覆盖 asset：下载直链永远不变，点开即可下最新 APK。
+      - name: Publish downloadable APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -e
+          TAG="debug-latest"
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          cp "$APK" forge-assist-debug.apk
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" forge-assist-debug.apk --clobber
+          else
+            gh release create "$TAG" forge-assist-debug.apk \
+              --title "forge-assist debug (自动构建)" \
+              --notes "commit $SHA"
+          fi
+          URL="https://github.com/$REPO/releases/download/$TAG/forge-assist-debug.apk"
+          echo "DOWNLOAD_URL=$URL"
+          echo "DOWNLOAD_URL=$URL" >> "$GITHUB_STEP_SUMMARY"
