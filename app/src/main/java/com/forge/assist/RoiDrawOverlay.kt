@@ -75,15 +75,9 @@ class RoiDrawOverlay(context: Context) : View(context) {
         val bx1 = roi[2] * width; val by1 = roi[3] * height
         canvas.drawRect(bx0, by0, bx1, by1, roiPaint)
 
-        if (r.hold) {
-            hint(canvas, "用户选卡中 · 引擎待机（不点击）")
-            return
-        }
-        if (!r.ok) {
-            hint(canvas, "框内未量到判定条 · 调整框或等待")
-            return
-        }
-
+        // 判定条色块只在 ok 且未挂起时画；判定线单独画在最后并置顶，
+        // 不被 hold / !ok 的提前 return 吞掉（高速失锁时蓝线会"愣在原地"）。
+        val showBar = !r.hold && r.ok
         val y0 = sy(r.judgeY0)
         val y1 = sy(r.judgeY1)
         val barH = y1 - y0
@@ -93,7 +87,7 @@ class RoiDrawOverlay(context: Context) : View(context) {
         val barRect = RectF(bx0, y0, bx1, y1)
         val barPath = Path().apply { addRoundRect(barRect, radius, radius, Path.Direction.CW) }
 
-        canvas.save()
+        if (showBar) canvas.save()
         canvas.clipPath(barPath)
         // 三段色块铺满整条：首段左边界推到框左、末段右边界推到框右，
         // 蓝色轨道段也归 OK 区，色块大小才与真实判定条一致。
@@ -103,8 +97,7 @@ class RoiDrawOverlay(context: Context) : View(context) {
             val p = if (r.zoneType[i] == 0f) greatPaint else okPaint
             canvas.drawRect(x0, y0, x1, y1, p)
         }
-        canvas.restore()
-        canvas.drawPath(barPath, barOutline)
+        if (showBar) { canvas.restore(); canvas.drawPath(barPath, barOutline) }
 
         // 判定线双层描边：深色粗底 + 青色细线，叠在任何色块上都清晰。
         // 采样 → 主线程 post → invalidate → VSync 有 20~40ms 延迟；高速时按
@@ -114,13 +107,20 @@ class RoiDrawOverlay(context: Context) : View(context) {
                 Math.min(0.050f, (SystemClock.elapsedRealtime() - r.sampleMs) / 1000f) else 0f
             val shown = r.pointerX + r.pointerVel * lag + 0.5f * r.pointerAcc * lag * lag
             val x = sx(Math.max(0f, Math.min(1f, shown)))
+            // conf<0.9 是失锁外推：线变淡但继续移动，不再冻结或凭空消失。
+            ptrPaint.alpha = if (r.pointerConf >= 0.90f) 255 else 170
+            ptrHalo.alpha = if (r.pointerConf >= 0.90f) 224 else 140
             canvas.drawLine(x, by0, x, by1, ptrHalo)
             canvas.drawLine(x, by0, x, by1, ptrPaint)
         }
 
-        val txt = "GREAT ${String.format("%.3f", r.greatX0)}~${String.format("%.3f", r.greatX1)}  " +
-            "ptr ${String.format("%.3f", r.pointerX)}  conf ${String.format("%.2f", r.pointerConf)}  " +
-            "fill ${String.format("%.2f", r.barFill)}${if (r.predicted) " (预测)" else ""}"
+        val txt = when {
+            r.hold -> "用户选卡中 · 引擎待机（不点击）"
+            !r.ok  -> "框内未量到判定条 · 调整框或等待"
+            else -> "GREAT ${String.format("%.3f", r.greatX0)}~${String.format("%.3f", r.greatX1)}  " +
+                "ptr ${String.format("%.3f", r.pointerX)}  conf ${String.format("%.2f", r.pointerConf)}  " +
+                "fill ${String.format("%.2f", r.barFill)}${if (r.predicted) " (预测)" else ""}"
+        }
         hint(canvas, txt, by0, by1)
     }
 

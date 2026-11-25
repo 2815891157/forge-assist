@@ -123,6 +123,10 @@ public final class RoiEngine {
     private BarMode modeCand = BarMode.NORMAL;
     private int modeCandCnt = 0;
     private float lastA = 0f;                 // 加速度
+    // 失锁期间的增量外推状态：每帧按 dtStep 步进，不用「锚点+累积 dt」，
+    // 后者在高速时二次项爆炸、且 miss>3 就冻结成"愣在原地"。
+    private float exX = -1f, exV = 0f, exA = 0f;
+    private long lastFrameMs = -1L, prevFrameMs = -1L;
     // 判定条上下沿一局里固定：前 8 帧取中位数锁定，之后整局不再重画，
     // 圆角轮廓不会忽长忽短。重框选 / 重开局由 reset() 清空。
     private float lockY0 = -1f, lockY1 = -1f;
@@ -141,6 +145,7 @@ public final class RoiEngine {
     /** 重新框选 / 重开一局时调。 */
     public void reset() {
         lastX = -1f; lastV = 0f; lastA = 0f; lastT = -1L; miss = 0;
+        exX = -1f; exV = 0f; exA = 0f; lastFrameMs = -1L; prevFrameMs = -1L;
         stableMode = null; modeCand = BarMode.NORMAL; modeCandCnt = 0;
         lockY0 = -1f; lockY1 = -1f; yBufN = 0;
         sVX0 = -1f; sVX1 = -1f;
@@ -155,6 +160,9 @@ public final class RoiEngine {
     public Result feed(int[] argb, int w, int h, long nowMs) {
         Result o = new Result();
         o.sampleMs = nowMs;
+        if (lastFrameMs < 0L) lastFrameMs = nowMs - 17L;
+        prevFrameMs = lastFrameMs;
+        lastFrameMs = nowMs;
         if (argb == null || argb.length < w * h || w < 8 || h < 8) {
             o.paper = currentPaper();   // 异常帧维持上一电平
             return o;
@@ -280,11 +288,13 @@ public final class RoiEngine {
             int[] bidx = where(rpBall, ballThr);
             // 旧版按"离上一帧位置最近"选段：速度越来越快时真实段离 lastX 很远，
             // 会被背景亮团抢走，正是后期追不上的根因。改用速度+加速度预测位置选段。
-            float dtSel = (lastT >= 0L) ? Math.min(0.2f, Math.max(0f, (nowMs - lastT) / 1000f)) : 0f;
-            float predX = (lastX >= 0f && miss <= 3)
-                ? clamp(lastX + lastV * dtSel + 0.5f * lastA * dtSel * dtSel, -0.2f, 1.2f)
+            float dtSel = (prevFrameMs >= 0L)
+                ? Math.min(0.12f, Math.max(0f, (nowMs - prevFrameMs) / 1000f)) : 0.017f;
+            float predX = (exX >= 0f)
+                ? clamp(exX + exV * dtSel + 0.5f * exA * dtSel * dtSel, -0.2f, 1.2f)
                 : -1f;
-            float reach = Math.abs(lastV) * dtSel + 0.18f;
+            // 高速段每帧位移大，窗口按速度自适应，别把真实球段当"离太远"罚掉。
+            float reach = Math.abs(exV) * dtSel + 0.18f + 0.20f;
             int[] best = null;
             float bestScore = Float.MAX_VALUE;
             int bi = 0;
@@ -318,9 +328,11 @@ public final class RoiEngine {
             }
         }
 
-        boolean hasTrack = lastX >= 0f && miss <= 3 && lastT >= 0L;
+        boolean hasTrack = exX >= 0f;
         if (!structureOK(a, bx, jy0, jy1, w, h, px, hasTrack)) {
-            o.reject = true; o.hold = true; o.ok = false; o.pointerConf = 0f;
+            // 结构拒绝也保留外推位置：绘制层据此继续画线，不冻结、不跳回 x=0。
+            stepExtrapolation(o, nowMs);
+            o.reject = true; o.hold = true; o.ok = false;
             lastX = -1f; lastV = 0f; lastA = 0f; lastT = -1L; miss = 0;
             // 喂错/遮挡帧不清行带锁定：判定条还在原位，重锁只会让轮廓跳一下。
             sVX0 = -1f; sVX1 = -1f;
@@ -370,14 +382,17 @@ public final class RoiEngine {
         if (px < 0f) { miss++; return predict(o, nowMs); }
         if (lastX >= 0f && lastT >= 0L && nowMs > lastT) {
             float dt = (nowMs - lastT) / 1000f;
-            float v = clamp((px - lastX) / dt, -20f, 20f);
-            o.pointerVel = clamp(0.75f * v + 0.25f * lastV, -20f, 20f);
+            float v = clamp((px - lastX) / dt, -30f, 30f);
+            o.pointerVel = clamp(0.85f * v + 0.15f * lastV, -30f, 30f);
             float acc = (v - lastV) / Math.max(dt, 0.001f);
-            o.pointerAcc = clamp(0.60f * acc + 0.40f * lastA, -80f, 80f);
+            o.pointerAcc = clamp(0.70f * acc + 0.30f * lastA, -200f, 200f);
         } else {
-            o.pointerAcc = 0f;
+            // 刚从失锁恢复：接续外推速度，别让重新锁定第一帧速度归零。
+            o.pointerVel = clamp(exV, -30f, 30f);
+            o.pointerAcc = clamp(exA, -200f, 200f);
         }
         lastA = o.pointerAcc; lastV = o.pointerVel; lastX = px; lastT = nowMs; miss = 0;
+        exX = px; exV = o.pointerVel; exA = o.pointerAcc;
         o.pointerX = px; o.pointerConf = 0.95f; o.predicted = false;
 
         // 5) BAR_FILL：避开上方蓝灰底衬与下方地面浅青，只取 0.745h~0.95h。
@@ -413,7 +428,7 @@ public final class RoiEngine {
 
     /** 有橙优先点橙段；整条橙/只有黄则点整条。弹窗、被拒绝时一律不点。 */
     public static boolean shouldTap(Result r, long leadMs) {
-        if (r == null || r.reject || r.hold || !r.ok || r.pointerConf <= 0f) return false;
+        if (r == null || r.reject || r.hold || !r.ok || r.pointerConf < 0.70f) return false;
         if (r.paper == PaperSignal.PAPER_VISIBLE) return false;
         if (r.tapX1 <= r.tapX0) return false;
         float t = leadMs / 1000f;
@@ -475,6 +490,7 @@ public final class RoiEngine {
                 if (o.paperEvent == PaperEvent.DISAPPEARED) {
                     // 清速度基准，否则恢复首帧会拿弹窗前旧位置算提前量。
                     lastX = -1f; lastV = 0f; lastA = 0f; lastT = -1L; miss = 0;
+                    exX = -1f; exV = 0f; exA = 0f; lastFrameMs = -1L; prevFrameMs = -1L;
                     stableMode = null; modeCand = BarMode.NORMAL; modeCandCnt = 0;
                     lockY0 = -1f; lockY1 = -1f; yBufN = 0;
                     sVX0 = -1f; sVX1 = -1f;
@@ -636,19 +652,35 @@ public final class RoiEngine {
         return Math.max(Math.min(a, b), Math.min(Math.max(a, b), c));
     }
 
-    private Result predict(Result o, long nowMs) {
-        // 小球被火焰/发光短暂遮住 ≤3 帧用速度外推，超过才 conf=0 交 WAIT。
-        if (lastX >= 0f && miss <= 3 && lastT >= 0L) {
-            float dt = Math.max(0f, (nowMs - lastT) / 1000f);
-            o.pointerX = clamp(lastX + lastV * dt + 0.5f * lastA * dt * dt, 0f, 1f);
-            o.pointerConf = 0.70f;
-            o.pointerVel = lastV; o.pointerAcc = lastA;
-            o.predicted = true;
-        } else {
-            // 失锁不归零：保留上次位置，避免绘制层/上层看到 x=0 的突变（视觉上像卡在框左边）。
-            if (lastX >= 0f) o.pointerX = lastX;
+    /** 失锁增量外推：每帧按真实帧间隔步进，匀速+加速度；撞到框边折返（判定线往复扫描）。
+     *  窗口 12 帧，conf 递减但始终 >0，绘制层持续画线，不会"愣在原地"。
+     *  长期外推 conf=0.55 会被 shouldTap 挡住，只用于视觉跟随，不用于点击。 */
+    private void stepExtrapolation(Result o, long nowMs) {
+        if (exX < 0f) {
             o.pointerConf = 0f; o.pointerAcc = 0f;
+            return;
         }
+        float dt = (prevFrameMs >= 0L)
+            ? clamp((nowMs - prevFrameMs) / 1000f, 0f, 0.10f) : 0.017f;
+        if (dt <= 0f) dt = 0.017f;
+        // 真实扫描是正弦，恒定加速度只在折返前一小段成立。超过 3 帧后
+        // 让加速度快速衰减、速度收敛，外推退化成缓慢匀速，避免来回乱跳。
+        if (miss > 3) { exA *= 0.55f; exV = clamp(exV * 0.96f, -8f, 8f); }
+        exX += exV * dt + 0.5f * exA * dt * dt;
+        exV += exA * dt;
+        if (exX < 0f) { exX = -exX; exV = -exV * 0.85f; exA = 0f; }
+        else if (exX > 1f) { exX = 2f - exX; exV = -exV * 0.85f; exA = 0f; }
+        exX = clamp(exX, 0f, 1f);
+        exV = clamp(exV, -12f, 12f);
+        o.pointerX = exX; o.pointerVel = exV; o.pointerAcc = exA;
+        // conf 始终 >0：绘制层一直画线，绝不"愣在原地"。低置信只用于视觉，
+        // shouldTap 门槛 0.70 挡住长期外推，不会误点。
+        o.pointerConf = (miss <= 3) ? 0.70f : (miss <= 10 ? 0.55f : 0.35f);
+        o.predicted = true;
+    }
+
+    private Result predict(Result o, long nowMs) {
+        stepExtrapolation(o, nowMs);
         return o;
     }
 
