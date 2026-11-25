@@ -638,31 +638,28 @@ class CaptureService : Service() {
             val limit = buf.limit()
             val alpha = 0xFF shl 24
             var sampled = 0L; var nonBlack = 0L
+            // ImageReader 用 PixelFormat.RGBA_8888：plane 内存字节序固定是 R,G,B,A。
+            // 旧版在 pxStride==4 时按 32 位整数读成 0xAARRGGBB，但真机 ByteBuffer
+            // 是 native(小端)序，实际得到 0xAABBGGRR，ushr24 取到的是 A(0xFF)
+            // → R 恒 255、整帧爆红；cropRoi 再把这份数据原样喂给引擎和调试录制。
+            // 现在整行批量读成字节数组逐点取，不依赖任何 byte order 假设，
+            // 且每行只有一次 bulk get，比逐像素三次 absolute get 更快。
+            val rowBytes = w * pxStride
+            val rowBuf = ByteArray(rowBytes)
             outer@ for (y in 0 until h) {
                 val rowStart = y * rowStride
-                if (pxStride == 4) {
-                    if (rowStart + w * 4 > limit) break@outer
-                    buf.position(rowStart)
-                    var idx = y * w
-                    for (x in 0 until w) {
-                        val p = buf.int
-                        val rr = (p ushr 24) and 0xFF
-                        val gg = (p ushr 16) and 0xFF
-                        val bb = (p ushr 8) and 0xFF
-                        if ((idx and 63) == 0) { sampled++; if ((rr or gg or bb) != 0) nonBlack++ }
-                        out[idx++] = alpha or (rr shl 16) or (gg shl 8) or bb
-                    }
-                } else {
-                    for (x in 0 until w) {
-                        val pos = rowStart + x * pxStride
-                        if (pos + 3 > limit) break@outer
-                        val rr = buf.get(pos).toInt() and 0xFF
-                        val gg = buf.get(pos + 1).toInt() and 0xFF
-                        val bb = buf.get(pos + 2).toInt() and 0xFF
-                        val idx = y * w + x
-                        if ((idx and 63) == 0) { sampled++; if ((rr or gg or bb) != 0) nonBlack++ }
-                        out[idx] = alpha or (rr shl 16) or (gg shl 8) or bb
-                    }
+                if (rowStart + rowBytes > limit) break@outer
+                buf.position(rowStart)
+                buf.get(rowBuf, 0, rowBytes)
+                var o = 0
+                for (x in 0 until w) {
+                    val rr = rowBuf[o].toInt() and 0xFF
+                    val gg = rowBuf[o + 1].toInt() and 0xFF
+                    val bb = rowBuf[o + 2].toInt() and 0xFF
+                    val idx = y * w + x
+                    if ((idx and 63) == 0) { sampled++; if ((rr or gg or bb) != 0) nonBlack++ }
+                    out[idx] = alpha or (rr shl 16) or (gg shl 8) or bb
+                    o += pxStride
                 }
             }
             sampledTotal += sampled; sampledNonBlack += nonBlack
