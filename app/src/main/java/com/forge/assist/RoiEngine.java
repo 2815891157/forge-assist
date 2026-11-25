@@ -606,6 +606,8 @@ public final class RoiEngine {
             o.pointerVel = lastV;
             o.predicted = true;
         } else {
+            // 失锁不归零：保留上次位置，避免绘制层/上层看到 x=0 的突变（视觉上像卡在框左边）。
+            if (lastX >= 0f) o.pointerX = lastX;
             o.pointerConf = 0f;
         }
         return o;

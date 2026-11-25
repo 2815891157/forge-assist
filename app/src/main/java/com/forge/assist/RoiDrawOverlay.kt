@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.view.View
 
@@ -22,13 +24,25 @@ class RoiDrawOverlay(context: Context) : View(context) {
         color = Color.GREEN
         strokeWidth = 2f * dp
     }
+    // 半透明填充压到很低：叠在真实判定条上不遮挡画面，也不污染回帧。
     private val greatPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = 0x5500FF00
+        color = 0x3300FF66
     }
     private val okPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = 0x33FFFF00
+        color = 0x1AFFFF00
+    }
+    // 整条判定条组件轮廓：用户框选的就是整条胶囊，右端圆角必须画出来。
+    private val barOutline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xFF00FF88.toInt()
+        strokeWidth = 2f * dp
+    }
+    private val ptrHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xE0002030.toInt()
+        strokeWidth = 7f * dp
     }
     private val ptrPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -71,25 +85,47 @@ class RoiDrawOverlay(context: Context) : View(context) {
 
         val y0 = sy(r.judgeY0)
         val y1 = sy(r.judgeY1)
+        val barH = y1 - y0
+        // 用户框选 ROI 就是整条胶囊：组件框横贯整框，右端按条高自适应圆角。
+        // 只画暖色三段会让右上角差一大截（右侧蓝色轨道段没框到），这是旧版偏差主因。
+        val radius = Math.min(barH * 0.45f, (bx1 - bx0) * 0.03f)
+        val barRect = RectF(bx0, y0, bx1, y1)
+        val barPath = Path().apply { addRoundRect(barRect, radius, radius, Path.Direction.CW) }
+
+        canvas.save()
+        canvas.clipPath(barPath)
+        // 三段色块铺满整条：首段左边界推到框左、末段右边界推到框右，
+        // 蓝色轨道段也归 OK 区，色块大小才与真实判定条一致。
         for (i in r.zoneType.indices) {
+            val x0 = if (i == 0) bx0 else sx(r.zoneX0[i])
+            val x1 = if (i == r.zoneType.size - 1) bx1 else sx(r.zoneX1[i])
             val p = if (r.zoneType[i] == 0f) greatPaint else okPaint
-            canvas.drawRect(sx(r.zoneX0[i]), y0, sx(r.zoneX1[i]), y1, p)
+            canvas.drawRect(x0, y0, x1, y1, p)
         }
-        if (r.pointerX >= 0f) {
+        canvas.restore()
+        canvas.drawPath(barPath, barOutline)
+
+        // 判定线双层描边：深色粗底 + 青色细线，叠在任何色块上都清晰，
+        // 不会被半透明判定条色块「吃掉」。conf=0 时不画，避免线钉在框左边看着像卡住。
+        if (r.pointerConf > 0f) {
             val x = sx(r.pointerX)
+            canvas.drawLine(x, by0, x, by1, ptrHalo)
             canvas.drawLine(x, by0, x, by1, ptrPaint)
         }
 
         val txt = "GREAT ${String.format("%.3f", r.greatX0)}~${String.format("%.3f", r.greatX1)}  " +
             "ptr ${String.format("%.3f", r.pointerX)}  conf ${String.format("%.2f", r.pointerConf)}  " +
             "fill ${String.format("%.2f", r.barFill)}${if (r.predicted) " (预测)" else ""}"
-        hint(canvas, txt)
+        hint(canvas, txt, by0, by1)
     }
 
-    private fun hint(canvas: Canvas, s: String) {
+    /** 文字条避开判定线：优先放框上方，放不下才放框下方，不压住青色竖线。 */
+    private fun hint(canvas: Canvas, s: String, by0: Float, by1: Float) {
         val w = hintText.measureText(s) + 20f * dp
-        val top = 8f * dp
-        canvas.drawRect(8f * dp, top, 8f * dp + w, top + 24f * dp, hintBg)
+        val h = 24f * dp
+        val top = if (by0 > h + 12f * dp) by0 - h - 6f * dp else Math.min(by1 + 6f * dp, height - h - 6f * dp)
+        canvas.drawRect(8f * dp, top, 8f * dp + w, top + h, hintBg)
         canvas.drawText(s, 18f * dp, top + 18f * dp, hintText)
     }
+    private fun hint(canvas: Canvas, s: String) = hint(canvas, s, 0f, 0f)
 }
