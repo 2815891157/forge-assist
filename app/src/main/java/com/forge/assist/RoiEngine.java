@@ -286,30 +286,24 @@ public final class RoiEngine {
             // 阈值按带高固定，不随 rbmax 漂：发光/火焰抬高峰值会让真球段忽隐忽现。
             int ballThr = (int) clamp(Math.round(0.12f * py1), 2f, Math.max(2f, 0.30f * py1));
             int[] bidx = where(rpBall, ballThr);
-            // 旧版按"离上一帧位置最近"选段：速度越来越快时真实段离 lastX 很远，
-            // 会被背景亮团抢走，正是后期追不上的根因。改用速度+加速度预测位置选段。
-            float dtSel = (prevFrameMs >= 0L)
-                ? Math.min(0.12f, Math.max(0f, (nowMs - prevFrameMs) / 1000f)) : 0.017f;
-            float predX = (exX >= 0f)
-                ? clamp(exX + exV * dtSel + 0.5f * exA * dtSel * dtSel, -0.2f, 1.2f)
-                : -1f;
-            // 高速段每帧位移大，窗口按速度自适应，别把真实球段当"离太远"罚掉。
-            float reach = Math.abs(exV) * dtSel + 0.18f + 0.20f;
+            // 检测与预测分离：本帧位置只由本帧像素决定，绝不用上一帧速度/加速度
+            // 去"选"候选段。2.0 首版就是纯逐帧取最长连续段，判定线与小球 100% 重合；
+            // 后来把预测位置塞进选段打分，速度越快预测越偏、越容易选错段，正是
+            // 后期跟不上的根因。速度只用于 shouldTap 提前量与失锁外推。
+            // 这里按「段内投影总和」选最强的一坨，比首版最长段更抗火焰碎块。
             int[] best = null;
-            float bestScore = Float.MAX_VALUE;
+            long bestSum = -1L;
             int bi = 0;
             while (bi < bidx.length) {
                 int bj = bi;
-                while (bj + 1 < bidx.length && bidx[bj + 1] - bidx[bj] <= 4) bj++;
+                long segSum = rpBall[bidx[bi]];
+                while (bj + 1 < bidx.length && bidx[bj + 1] - bidx[bj] <= 4) {
+                    bj++;
+                    segSum += rpBall[bidx[bj]];
+                }
                 int segW = bidx[bj] - bidx[bi] + 1;
-                if (segW <= 0.20f * w + 4) {
-                    float c = (bidx[bi] + bidx[bj]) / 2f / w;
-                    float score;
-                    if (predX >= 0f) {
-                        float d = Math.abs(c - predX);
-                        score = d + (d > reach ? 0.5f : 0f);
-                    } else score = -(float) segW;
-                    if (score < bestScore) { bestScore = score; best = new int[]{bidx[bi], bidx[bj]}; }
+                if (segW <= 0.20f * w + 4 && segSum > bestSum) {
+                    bestSum = segSum; best = new int[]{bidx[bi], bidx[bj]};
                 }
                 bi = bj + 1;
             }
