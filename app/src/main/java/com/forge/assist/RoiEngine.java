@@ -24,27 +24,32 @@ public final class RoiEngine {
     public enum PaperSignal { PAPER_VISIBLE, PAPER_GONE }
     /** 只在翻转那一帧给一次，其余帧 NONE。 */
     public enum PaperEvent { NONE, APPEARED, DISAPPEARED }
+    /** 判定条形态：有橙优先点橙；整条橙也可点；无橙则允许点黄。 */
+    public enum BarMode { NORMAL, FULL_ORANGE, YELLOW_ONLY }
 
     public static final class Result {
         public boolean ok;                       // 本帧是否量到判定条
         public boolean hold;                     // 挂起，零操作
         public boolean reject;                   // 喂进来的不像用户框选 ROI，拒绝输出
+        public BarMode barMode;                  // 本帧判定条形态
         public float[] zoneType;                 // 3 段：0=GREAT 1=OK
         public float[] zoneX0;
         public float[] zoneX1;
-        public float greatX0, greatX1, greatW;
-        public float judgeY0, judgeY1;           // 判定条上下沿（仅可视化）
-        public float pointerX;                   // 判定线 x
-        public float pointerConf;                // 0 / 0.60(外推) / 0.95(实测)
-        public float pointerVel;                 // 归一化/秒，上层算提前量
+        public float greatX0, greatX1, greatW;  // 橙段；无橙时为 0
+        public float tapX0, tapX1;               // 本帧允许点击的区间
+        public float judgeY0, judgeY1;
+        public float pointerX;                   // 判定线 x = 白锤/小圆球中心
+        public float pointerConf;                // 0 / 0.70(外推) / 0.95(实测)
+        public float pointerVel;
         public boolean predicted;
-        public float barFill;                    // 0..1
+        public float barFill;
         public PaperSignal paper;
         public PaperEvent  paperEvent;
-        public float       paperRatio;           // 仅调试回放，不参与判定
+        public float       paperRatio;
 
         Result() {
             zoneType = new float[3]; zoneX0 = new float[3]; zoneX1 = new float[3];
+            barMode = BarMode.NORMAL;
             paper = PaperSignal.PAPER_GONE;
             paperEvent = PaperEvent.NONE;
         }
@@ -68,6 +73,15 @@ public final class RoiEngine {
     }
     private static boolean isBall(int r, int g, int b) {
         return r > 190 && g > 165 && b < 190 && r > b + 40;
+    }
+    // 白锤：低饱和亮白/暖白。橙色火焰(min 低)、金色发光描边(diff 大)都不命中。
+    private static boolean isHammer(int r, int g, int b) {
+        int mx = Math.max(r, Math.max(g, b)), mn = Math.min(r, Math.min(g, b));
+        return mn > 160 && (mx - mn) < 62 && r >= b - 6 && b > 120;
+    }
+    // 金色圆环：b 偏高，区别于橙色火焰(b 通常 <110)。
+    private static boolean isRing(int r, int g, int b) {
+        return r > 185 && g > 155 && b > 105 && b < 205 && r > b + 22 && g > b + 6;
     }
     private static boolean isCyan(int r, int g, int b) {
         return g > r + 18 && b > r + 6 && g > 140 && b > 120;
@@ -154,87 +168,111 @@ public final class RoiEngine {
             return o;
         }
 
-        // 1) JUDGE_BAR：框内 1D 列投影
-        int[] cp = profile(argb, w, h, 0, h, K_WARM, 0, w);
-        int cmax = max(cp);
-        if (cmax <= 0) { miss++; return predict(o, nowMs); }
-        int[] cols = where(cp, 0.25f * cmax);
-        int[] run = longestRun(cols, 3);
-        if (run == null || run[1] - run[0] < 0.03f * w) { miss++; return predict(o, nowMs); }
-        int a = run[0], bx = run[1];
-
-        // 行投影收紧到真实条高
-        int[] rp = rowProfile(argb, w, a, bx + 1, 0);
-        int rmax = max(rp);
-        int[] rr = longestRun(where(rp, 0.22f * Math.max(1, rmax)), 2);
-        int jy0 = rr != null ? rr[0] : 0;
-        int jy1 = rr != null ? rr[1] + 1 : h;
+        // 1) 先定判定条行带。旧版 K_WARM 列投影扫 0..h，条上方橙色火焰小团
+        //    会一起进投影抢段；现在先用全高行投影找实心色块高台，再只在带内投影。
+        int[] rpAll = rowProfile(argb, w, 0, w, 0);
+        int rmaxAll = max(rpAll);
+        int[] rrun = longestRun(where(rpAll, 0.30f * Math.max(1, rmaxAll)), 2);
+        if (rrun == null || rrun[1] - rrun[0] < 0.04f * h) { miss++; return predict(o, nowMs); }
+        int jy0 = rrun[0], jy1 = rrun[1] + 1;
         o.judgeY0 = (float) jy0 / h;
         o.judgeY1 = (float) jy1 / h;
 
-        // 判定线移进橙区时会把橙段切成两截（缺口约 0.017w），gap 要够大连回整段。
+        int[] cp = profile(argb, w, h, jy0, jy1, K_WARM, 0, w);
+        int cmax = max(cp);
+        if (cmax <= 0) { miss++; return predict(o, nowMs); }
+        int[] run = longestRun(where(cp, 0.25f * cmax), 3);
+        if (run == null || run[1] - run[0] < 0.03f * w) { miss++; return predict(o, nowMs); }
+        int a = run[0], bx = run[1];
+        int barW = bx - a + 1;
+
+        // 2) 橙段：只在条带内取，且要求「实心列带」。火焰是零散小团，列命中稀疏，
+        //    绝对行数阈值会把它滤掉；gap 容忍判定线竖柱切开的橙段。
         int[] op = profile(argb, w, h, jy0, jy1, K_ORANGE, a, bx + 1);
         int omax = max(op);
         int greatGap = Math.max(2, (int) (0.03f * w));
-        int[] orun = omax > 0 ? longestRun(where(op, 0.35f * omax), greatGap) : null;
-        int ga, gb;
-        if (orun != null) { ga = a + orun[0]; gb = a + orun[1] + 1; }
-        else { ga = a + (bx - a) / 3; gb = a + 2 * (bx - a) / 3; }
+        int colThr = Math.max(2, (int) (0.30f * (jy1 - jy0)));
+        int[] orun = null;
+        if (omax > 0) {
+            int[] cand = longestRun(where(op, colThr), greatGap);
+            if (cand != null && (cand[1] - cand[0] + 1) >= Math.max(3, (int) (0.035f * barW))) orun = cand;
+        }
+        int ga = a, gb = a, ta = a, tb = bx + 1;
+        BarMode mode;
+        if (orun == null) {
+            mode = BarMode.YELLOW_ONLY;                 // 黄色消失/无橙：允许点整条黄
+        } else {
+            ga = a + orun[0]; gb = a + orun[1] + 1;
+            if ((gb - ga) >= 0.85f * barW) { mode = BarMode.FULL_ORANGE; ta = a; tb = bx + 1; }
+            else { mode = BarMode.NORMAL; ta = ga; tb = gb; }
+        }
 
-        // 判定条上方那个金色小球：颜色不随底色变，是整幅 ROI 最稳的锚点；
-        // 纯白背景被 b<190 排掉，只在 y<jy0 找。提前到守卫之前算，守卫要用。
+        // 3) POINTER：白色小锤定中心，金色小圆球只用来定窗。
+        //    不用速度外推门控：判定线往复扫描，折返点外推会冲出框边把窗口带偏。
+        //    橙色火焰团 b 低，既不命中金环也不命中白锤，天然被排除。
         int py1 = Math.max(1, jy0);
-        int[] pc = profile(argb, w, h, 0, py1, K_BALL, 0, w);
-        int pmax = max(pc);
         float px = -1f;
-        if (pmax > 0) {
-            int[] seg = longestRun(where(pc, 0.25f * pmax), 2);
-            if (seg != null && (seg[1] - seg[0] + 1) <= 0.20f * w) {
-                px = (seg[0] + seg[1]) / 2f / w;
+        int[] rpBall = profile(argb, w, h, 0, py1, K_RING, 0, w);
+        int rbmax = max(rpBall);
+        if (rbmax >= 2) {
+            int[] seg = longestRun(where(rpBall, 0.30f * rbmax), 3);
+            if (seg != null) {
+                float ringCx = (seg[0] + seg[1]) / 2f / w;
+                int g0 = Math.max(0, (int) (ringCx * w) - (int) (0.10f * w));
+                int g1 = Math.min(w, (int) (ringCx * w) + (int) (0.10f * w));
+                int[] hp = profile(argb, w, h, 0, py1, K_HAMMER, g0, g1);
+                if (max(hp) >= 2) {
+                    long sx = 0; int tot = 0;
+                    for (int i = 0; i < hp.length; ++i) { sx += (long) (g0 + i) * hp[i]; tot += hp[i]; }
+                    px = (float) sx / tot / w;
+                } else {
+                    px = ringCx;              // 白锤被火焰短暂遮住，退回环心
+                }
             }
         }
 
-        // 结构守卫：喂进来的必须是「严丝合缝圈住判定条的那一小块」。
-        // 实机录屏里 APP 误把整帧喂进来，引擎把顶部 HUD 文字当判定条、
-        // 把 HUD 橙色小方块当小球，照样 conf=0.95 自信输出。
-        // 真 ROI jy0 0.374~0.646、小球实测；整帧喂法 jy0 0.000~0.026。
-        // 别的界面即便下半部有暖条，也量不到判定条正上方那个小球。
-        // 不卡 barW 下限到 0.10w：判定条会变窄，最窄档只有 0.056w。
-        boolean hasTrack = lastX >= 0f && miss <= 2 && lastT >= 0L;
-        if (!structureOK(a, bx, ga, gb, jy0, jy1, w, h, px, hasTrack)) {
-            o.reject = true;
-            o.hold = true;
-            o.ok = false;
-            o.pointerConf = 0f;
+        boolean hasTrack = lastX >= 0f && miss <= 3 && lastT >= 0L;
+        if (!structureOK(a, bx, jy0, jy1, w, h, px, hasTrack)) {
+            o.reject = true; o.hold = true; o.ok = false; o.pointerConf = 0f;
             lastX = -1f; lastV = 0f; lastT = -1L; miss = 0;
-            return o;                       // zone 仍全 0，组件框全 0
+            return o;
         }
 
         o.ok = true;
-        o.zoneType[0] = 1; o.zoneX0[0] = (float) a / w;  o.zoneX1[0] = (float) ga / w;
-        o.zoneType[1] = 0; o.zoneX0[1] = (float) ga / w; o.zoneX1[1] = (float) gb / w;
-        o.zoneType[2] = 1; o.zoneX0[2] = (float) gb / w; o.zoneX1[2] = (float) (bx + 1) / w;
-        o.greatX0 = (float) ga / w; o.greatX1 = (float) gb / w;
-        o.greatW  = (float) (gb - ga) / w;
+        o.barMode = mode;
+        o.tapX0 = (float) ta / w; o.tapX1 = (float) tb / w;
+        if (mode == BarMode.YELLOW_ONLY) {
+            o.greatX0 = 0f; o.greatX1 = 0f; o.greatW = 0f;
+            for (int i = 0; i < 3; ++i) { o.zoneType[i] = 1; o.zoneX0[i] = (float) a / w; o.zoneX1[i] = (float) (bx + 1) / w; }
+        } else {
+            o.greatX0 = (float) ga / w; o.greatX1 = (float) gb / w;
+            o.greatW  = (float) (gb - ga) / w;
+            if (mode == BarMode.FULL_ORANGE) {
+                for (int i = 0; i < 3; ++i) { o.zoneType[i] = 0; o.zoneX0[i] = (float) a / w; o.zoneX1[i] = (float) (bx + 1) / w; }
+            } else {
+                o.zoneType[0] = 1; o.zoneX0[0] = (float) a / w;  o.zoneX1[0] = (float) ga / w;
+                o.zoneType[1] = 0; o.zoneX0[1] = (float) ga / w; o.zoneX1[1] = (float) gb / w;
+                o.zoneType[2] = 1; o.zoneX0[2] = (float) gb / w; o.zoneX1[2] = (float) (bx + 1) / w;
+            }
+        }
 
-        // 2) POINTER：px 已在守卫前算好。小球被裁/特效遮住时走 ≤2 帧外推。
+        // 4) 速度：旧 0.45/0.55 把真实速度砍掉约一半，71ms 提前量严重滞后。
         if (px < 0f) { miss++; return predict(o, nowMs); }
         if (lastX >= 0f && lastT >= 0L && nowMs > lastT) {
             float dt = (nowMs - lastT) / 1000f;
-            float v = (px - lastX) / dt;
-            o.pointerVel = 0.45f * v + 0.55f * lastV;
+            float v = clamp((px - lastX) / dt, -12f, 12f);
+            o.pointerVel = 0.80f * v + 0.20f * lastV;
         }
         lastV = o.pointerVel; lastX = px; lastT = nowMs; miss = 0;
         o.pointerX = px; o.pointerConf = 0.95f; o.predicted = false;
 
-        // 3) BAR_FILL：避开上方蓝灰底衬与下方地面浅青，只取 0.745h~0.95h。
+        // 5) BAR_FILL：避开上方蓝灰底衬与下方地面浅青，只取 0.745h~0.95h。
         int cy0 = Math.max(Math.min(h - 1, jy1 + 4), (int) (0.745f * h));
         int cy1 = Math.min(h, (int) (0.95f * h));
         if (cy1 - cy0 >= 4) {
             int[] cc = profile(argb, w, h, cy0, cy1, K_CYAN, 0, w);
             int cmax2 = max(cc);
             if (cmax2 > 0) {
-                // gap=12：白字/高光切缝要连回整条
                 int[] cr = longestRun(where(cc, 0.30f * cmax2), 12);
                 if (cr != null) {
                     float denom = Math.max(1f, barNominal * w);
@@ -245,30 +283,27 @@ public final class RoiEngine {
         return o;
     }
 
-    /** 判定条结构断言：不像用户框选 ROI 就拒绝，避免喂错内容还自信输出。 */
-    private static boolean structureOK(int a, int bx, int ga, int gb,
-                                       int jy0, int jy1, int w, int h,
-                                       float px, boolean hasTrack) {
+    /** 只校验「这是不是用户框选的那一小块」，不再写死黄-橙-黄顺序。 */
+    private static boolean structureOK(int a, int bx, int jy0, int jy1,
+                                       int w, int h, float px, boolean hasTrack) {
         int barW = bx - a + 1;
-        return jy0 >= 0.30f * h                          // 判定条在框内下半部
-            && jy1 > jy0 && (jy1 - jy0) >= 0.05f * h
-            && barW >= 0.06f * w && barW <= 0.92f * w   // 太窄说明整条被判定线竖柱切断，
-                                                          // 此时 GREAT 会漂到边上，宁可拒绝
-            && ga > a                                    // 左侧有 OK 段
-            && gb <= bx + 1                              // GREAT 不越过整条
-            && gb > ga                                   // GREAT 非空
-            && (gb - ga) <= 0.70f * barW                 // GREAT 不能占满整条
-            && (px >= 0f || hasTrack);                   // 实测到小球；或有可信
-                                                          // 跨帧基准可外推(≤2帧)；
-                                                          // 全新 engine 量不到球 = 别的界面
+        // 整帧喂法只在 0.052h 的 HUD 细条上量到暖带、且 barW 仅 0.089w；
+        // 真 ROI 要么条高足够(紧框)，要么条宽足够(大白背景细条)。
+        // 两个条件都不涉及颜色顺序，三种判定形态都能过。
+        boolean solidBand = (jy1 - jy0) >= 0.09f * h || barW >= 0.15f * w;
+        return jy0 >= 0.30f * h
+            && jy1 > jy0 && (jy1 - jy0) >= 0.05f * h && solidBand
+            && barW >= 0.06f * w && barW <= 0.92f * w
+            && (px >= 0f || hasTrack);
     }
 
-    /** 落进 GREAT 段才建议点；弹窗期间、被拒绝时一律不点。 */
+    /** 有橙优先点橙段；整条橙/只有黄则点整条。弹窗、被拒绝时一律不点。 */
     public static boolean shouldTap(Result r, long leadMs) {
         if (r == null || r.reject || r.hold || !r.ok || r.pointerConf <= 0f) return false;
         if (r.paper == PaperSignal.PAPER_VISIBLE) return false;
+        if (r.tapX1 <= r.tapX0) return false;
         float pred = r.pointerX + r.pointerVel * (leadMs / 1000f);
-        return pred >= r.greatX0 && pred <= r.greatX1;
+        return pred >= r.tapX0 && pred <= r.tapX1;
     }
 
     /** 填 paper 电平 + 翻转事件；用最长连续米白行带判定。 */
@@ -325,7 +360,7 @@ public final class RoiEngine {
     }
 
     // ===== 内部工具 =====
-    private static final int K_WARM = 0, K_ORANGE = 1, K_CYAN = 3, K_BALL = 4;
+    private static final int K_WARM = 0, K_ORANGE = 1, K_CYAN = 3, K_BALL = 4, K_HAMMER = 5, K_RING = 6;
 
     /** 列投影，严格限定 [x0,x1)。GREAT 用 a..bx+1，避免右侧背景橙块抢段。 */
     private static int[] profile(int[] argb, int w, int h, int y0, int y1,
@@ -340,10 +375,12 @@ public final class RoiEngine {
                 if (isOverlay(r, g, b)) continue;
                 boolean hit;
                 switch (kind) {
-                    case K_ORANGE: hit = isOrange(r, g, b); break;
-                    case K_CYAN:   hit = isCyan(r, g, b);   break;
-                    case K_BALL:   hit = isBall(r, g, b);   break;
-                    default:       hit = isWarm(r, g, b);   break;
+                    case K_ORANGE:  hit = isOrange(r, g, b); break;
+                    case K_CYAN:    hit = isCyan(r, g, b);   break;
+                    case K_BALL:    hit = isBall(r, g, b);   break;
+                    case K_HAMMER:  hit = isHammer(r, g, b); break;
+                    case K_RING:    hit = isRing(r, g, b);   break;
+                    default:        hit = isWarm(r, g, b);   break;
                 }
                 if (hit) p[i]++;
             }
@@ -386,11 +423,11 @@ public final class RoiEngine {
     private static float clamp(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
     private Result predict(Result o, long nowMs) {
-        // 小球被遮 ≤2 帧用速度外推，超过就 conf=0 交 WAIT。
-        if (lastX >= 0f && miss <= 2 && lastT >= 0L) {
+        // 小球被火焰/发光短暂遮住 ≤3 帧用速度外推，超过才 conf=0 交 WAIT。
+        if (lastX >= 0f && miss <= 3 && lastT >= 0L) {
             float dt = Math.max(0f, (nowMs - lastT) / 1000f);
             o.pointerX = clamp(lastX + lastV * dt, 0f, 1f);
-            o.pointerConf = 0.60f;
+            o.pointerConf = 0.70f;
             o.pointerVel = lastV;
             o.predicted = true;
         } else {
