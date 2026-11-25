@@ -89,6 +89,13 @@ public final class RoiEngine {
         return g > r + 18 && b > r + 6 && g > 140 && b > 120;
     }
     // 判定条白色圆角轨道/发光边：亮、低饱和、不偏青。不是暖色，暖色投影量不到它。
+    // 系统提示气泡（"截图被系统停止"/"音频被抢占"）是近白中性大色块，
+    // isPaper 要求 r-b>=12 抓不到它；它盖住橙区会让引擎误判「无橙」并放宽狂点。
+    private static boolean isWhiteMask(int r, int g, int b) {
+        int mx = Math.max(r, Math.max(g, b)), mn = Math.min(r, Math.min(g, b));
+        return mn > 185 && (mx - mn) < 40;
+    }
+
     private static boolean isTrack(int r, int g, int b) {
         int mx = Math.max(r, Math.max(g, b)), mn = Math.min(r, Math.min(g, b));
         return mn > 135 && (mx - mn) < 80 && b <= r + 14 && r > 130 && g > 130;
@@ -132,6 +139,10 @@ public final class RoiEngine {
     private float lockY0 = -1f, lockY1 = -1f;
     private final float[] yBuf0 = new float[8], yBuf1 = new float[8];
     private int yBufN = 0;
+    // 橙区短暂被火焰/弹窗盖住时不许立刻切「无橙」放宽点整条；三态是持续状态。
+    private int frameNo = 0, lastOrangeFrame = -100;
+    private int lastGa = -1, lastGb = -1;
+    private int lastWhiteHoldFrame = -100;
     // 横段（橙段会变窄）仍轻平滑。
     private float sVX0 = -1f, sVX1 = -1f;
     private boolean paperVisible = false;
@@ -150,6 +161,8 @@ public final class RoiEngine {
         lockY0 = -1f; lockY1 = -1f; yBufN = 0;
         sVX0 = -1f; sVX1 = -1f;
         paperVisible = false; paperPending = 0; paperPendingVal = false;
+        frameNo = 0; lastOrangeFrame = -100; lastGa = -1; lastGb = -1;
+        lastWhiteHoldFrame = -100;
     }
 
     public PaperSignal currentPaper() {
@@ -160,6 +173,7 @@ public final class RoiEngine {
     public Result feed(int[] argb, int w, int h, long nowMs) {
         Result o = new Result();
         o.sampleMs = nowMs;
+        frameNo++;
         if (lastFrameMs < 0L) lastFrameMs = nowMs - 17L;
         prevFrameMs = lastFrameMs;
         lastFrameMs = nowMs;
@@ -171,6 +185,7 @@ public final class RoiEngine {
         int warmCnt = 0, paperCnt = 0, sum = 0;
         int[] rowPaper = new int[h];
         int[] rowWarm = new int[h];
+        int[] rowWhite = new int[h];
         for (int y = 0; y < h; ++y) {
             int row = y * w;
             for (int x = 0; x < w; ++x) {
@@ -180,6 +195,7 @@ public final class RoiEngine {
                 if (isOverlay(r, g, b)) continue;
                 if (isWarm(r, g, b)) { warmCnt++; rowWarm[y]++; }
                 if (isPaper(r, g, b)) { paperCnt++; rowPaper[y]++; }
+                if (isWhiteMask(r, g, b)) rowWhite[y]++;
             }
         }
         float meanBrightness = sum / (3f * w * h);
@@ -193,6 +209,19 @@ public final class RoiEngine {
             miss = 0;
             return o;
         }
+        // 横贯的近白提示气泡：橙区被遮住，此时量不到橙绝不是「只剩黄」。
+        // 直接挂起，不点、不识别，避免放宽成整条可点后连续误点。
+        int wb = 0, wcur = 0;
+        for (int y = 0; y < h; ++y) {
+            if ((float) rowWhite[y] / w > 0.45f) { if (++wcur > wb) wb = wcur; }
+            else wcur = 0;
+        }
+        if (wb >= Math.max(12, Math.round(0.20f * h))) {
+            o.hold = true; miss = 0;
+            lastWhiteHoldFrame = frameNo;
+            return o;
+        }
+
         // 旧压暗兜底，与 PAPER 不冲突。
         if ((float) warmCnt / (w * h) < 0.002f && meanBrightness < 110f) {
             o.hold = true;
@@ -265,9 +294,21 @@ public final class RoiEngine {
         int gva = a, gvb = a;                          // 橙段外接，只给绘制
         BarMode mode;
         if (orun == null) {
-            mode = BarMode.YELLOW_ONLY;                 // 黄色消失/无橙：允许点整条黄
+            // 刚量到过橙段、或本帧仍有橙像素痕迹（火焰/弹窗消退/竖柱切断把橙段
+            // 打散）→ 都是临时漏检，沿用上次橙段，不放宽成整条可点。
+            // 只有连续 20 帧既量不到橙段、又完全没有橙像素，才认「真的只剩黄」。
+            boolean recentOrange = frameNo - lastOrangeFrame < 20;
+            boolean orangeTrace = omax >= 2;
+            if ((recentOrange || orangeTrace) && lastGa >= 0 && lastGb > lastGa) {
+                ga = lastGa; gb = lastGb;
+                gva = ga; gvb = gb;
+                mode = BarMode.NORMAL;
+            } else {
+                mode = BarMode.YELLOW_ONLY;             // 黄色消失/无橙：允许点整条黄
+            }
         } else {
             ga = a + orun[0]; gb = a + orun[1] + 1;
+            lastOrangeFrame = frameNo; lastGa = ga; lastGb = gb;
             int loO = Math.max(1, Math.round(0.10f * omax));
             int[] ov = outerRun(op, orun, loO, greatGap, Math.max(4, (int) (0.10f * w)));
             gva = a + ov[0]; gvb = a + ov[1] + 1;
@@ -352,6 +393,9 @@ public final class RoiEngine {
         o.ok = true;
         o.barMode = eff;
         o.tapX0 = (float) ca / w; o.tapX1 = (float) cb / w;
+        // 白色系统提示气泡刚消退的前 4 帧：橙区多半还被半透明残影打散，
+        // 此时量不到橙绝不能按「整条可点」点下去。等画面稳定再恢复。
+        if (frameNo - lastWhiteHoldFrame < 4) o.tapX1 = o.tapX0;
 
         float vga = (float) Math.max(gva, va) / w;
         float vgb = (float) Math.min(gvb, vbx + 1) / w;
