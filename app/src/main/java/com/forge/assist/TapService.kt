@@ -47,6 +47,10 @@ class TapService : AccessibilityService() {
 
         @Volatile
         var instance: TapService? = null
+
+        /** 绘制层 View 实测宽高。cropRoi 必须用它换算，否则与绿框错位。 */
+        @Volatile var drawW = 0
+        @Volatile var drawH = 0
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())

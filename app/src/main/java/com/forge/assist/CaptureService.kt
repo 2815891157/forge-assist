@@ -112,6 +112,11 @@ class CaptureService : Service() {
     private var densityDpi = 1
     private var scaleX = 1f
     private var scaleY = 1f
+    // 绘制层 View 的实际宽高（含/不含系统装饰与 getRealMetrics 常不一致）。
+    // roi 是相对这个 View 归一化的；cropRoi 必须按同一基准换算到 ImageReader 像素，
+    // 否则裁图与绿框整体错位（实机表现为判定线恒定偏右约 20~25px）。
+    @Volatile private var drawW = 0
+    @Volatile private var drawH = 0
 
     private var fgStarted = false
     private var fgType = 0
@@ -514,12 +519,21 @@ class CaptureService : Service() {
 
     private class Crop(val data: IntArray, val w: Int, val h: Int)
 
-    /** 只把用户框内的像素交给引擎，其余画面一律不看。 */
+    /** 只把用户框内的像素交给引擎，其余画面一律不看。
+     *  roi → View 像素(roi*drawW) → ImageReader 像素(*w/screenW)，
+     *  与 RoiDrawOverlay.sx() 的 (roi*width) 严格同源。 */
     private fun cropRoi(px: IntArray, w: Int, h: Int): Crop? {
-        val x0 = (roi[0] * w).toInt().coerceIn(0, w - 2)
-        val y0 = (roi[1] * h).toInt().coerceIn(0, h - 2)
-        val x1 = (roi[2] * w).toInt().coerceIn(x0 + 2, w)
-        val y1 = (roi[3] * h).toInt().coerceIn(y0 + 2, h)
+        val vw = TapService.drawW.takeIf { it > 0 }
+            ?: drawW.takeIf { it > 0 } ?: screenW
+        val vh = TapService.drawH.takeIf { it > 0 }
+            ?: drawH.takeIf { it > 0 } ?: screenH
+        if (screenW <= 0 || screenH <= 0) return null
+        val kx = vw.toFloat() * w / screenW
+        val ky = vh.toFloat() * h / screenH
+        val x0 = (roi[0] * kx).toInt().coerceIn(0, w - 2)
+        val y0 = (roi[1] * ky).toInt().coerceIn(0, h - 2)
+        val x1 = (roi[2] * kx).toInt().coerceIn(x0 + 2, w)
+        val y1 = (roi[3] * ky).toInt().coerceIn(y0 + 2, h)
         val bw = x1 - x0; val bh = y1 - y0
         val data = IntArray(bw * bh)
         for (y in 0 until bh) System.arraycopy(px, (y0 + y) * w + x0, data, y * bw, bw)
@@ -747,6 +761,7 @@ class CaptureService : Service() {
     private fun showResult(r: RoiEngine.Result) {
         TapService.instance?.updateDraw(r, roi)
         serviceDraw?.let {
+            if (it.width > 0) { drawW = it.width; drawH = it.height }
             it.result = r
             it.roi = roi.copyOf()
             it.invalidate()
@@ -757,7 +772,10 @@ class CaptureService : Service() {
         if (serviceDraw != null) return
         try {
             val w = wm ?: (getSystemService(WINDOW_SERVICE) as WindowManager).also { wm = it }
-            val v = RoiDrawOverlay(this).apply { roi = this@CaptureService.roi.copyOf() }
+            val v = RoiDrawOverlay(this).apply {
+                roi = this@CaptureService.roi.copyOf()
+                post { if (width > 0) { this@CaptureService.drawW = width; this@CaptureService.drawH = height } }
+            }
             val lp = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,

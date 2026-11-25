@@ -64,6 +64,11 @@ class RoiDrawOverlay(context: Context) : View(context) {
     private fun sx(n: Float): Float = (roi[0] + n * (roi[2] - roi[0])) * width
     private fun sy(n: Float): Float = (roi[1] + n * (roi[3] - roi[1])) * height
 
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && h > 0) { TapService.drawW = w; TapService.drawH = h }
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val r = result
