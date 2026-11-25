@@ -86,6 +86,11 @@ public final class RoiEngine {
     private static boolean isCyan(int r, int g, int b) {
         return g > r + 18 && b > r + 6 && g > 140 && b > 120;
     }
+    // 判定条白色圆角轨道/发光边：亮、低饱和、不偏青。不是暖色，暖色投影量不到它。
+    private static boolean isTrack(int r, int g, int b) {
+        int mx = Math.max(r, Math.max(g, b)), mn = Math.min(r, Math.min(g, b));
+        return mn > 135 && (mx - mn) < 80 && b <= r + 14 && r > 130 && g > 130;
+    }
     // 牛皮纸 RGB≈(207,188,174)。排除纯白(r-b=0)、黄橙条(r-b>85)、
     // 蓝/青底(b 最大)、深色文字框(太暗)。
     private static boolean isPaper(int r, int g, int b) {
@@ -111,6 +116,15 @@ public final class RoiEngine {
     private float lastX = -1f, lastV = 0f;
     private long lastT = -1L;
     private int miss = 0;
+    // 模式迟滞：形态切换连续 2 帧才生效，未确认时可点区取新旧交集。
+    private BarMode stableMode = null;
+    private BarMode modeCand = BarMode.NORMAL;
+    private int modeCandCnt = 0;
+    // 速度 3 帧中值，抗单帧尖峰。
+    private final float[] vHist = new float[3];
+    private int vHistN = 0;
+    // 绘制外接框的跨帧基准（归一化）。像素级外接会随渐变/圆角逐帧跳，EMA 压住抖动。
+    private float sVY0 = -1f, sVY1 = -1f, sVX0 = -1f, sVX1 = -1f;
     private boolean paperVisible = false;
     private int paperPending = 0;
     private boolean paperPendingVal = false;
@@ -122,6 +136,9 @@ public final class RoiEngine {
     /** 重新框选 / 重开一局时调。 */
     public void reset() {
         lastX = -1f; lastV = 0f; lastT = -1L; miss = 0;
+        stableMode = null; modeCand = BarMode.NORMAL; modeCandCnt = 0;
+        vHistN = 0; vHist[0] = 0f; vHist[1] = 0f; vHist[2] = 0f;
+        sVY0 = -1f; sVY1 = -1f; sVX0 = -1f; sVX1 = -1f;
         paperVisible = false; paperPending = 0; paperPendingVal = false;
     }
 
@@ -175,8 +192,7 @@ public final class RoiEngine {
         int[] rrun = longestRun(where(rpAll, 0.30f * Math.max(1, rmaxAll)), 2);
         if (rrun == null || rrun[1] - rrun[0] < 0.04f * h) { miss++; return predict(o, nowMs); }
         int jy0 = rrun[0], jy1 = rrun[1] + 1;
-        o.judgeY0 = (float) jy0 / h;
-        o.judgeY1 = (float) jy1 / h;
+        int bandH = jy1 - jy0;
 
         int[] cp = profile(argb, w, h, jy0, jy1, K_WARM, 0, w);
         int cmax = max(cp);
@@ -185,6 +201,41 @@ public final class RoiEngine {
         if (run == null || run[1] - run[0] < 0.03f * w) { miss++; return predict(o, nowMs); }
         int a = run[0], bx = run[1];
         int barW = bx - a + 1;
+
+        // 色块外接 = 暖色核心 + 白色圆角轨道边。轨道不是暖色，用 warm 投影 lo=1
+        // 只会把上方小球/UI 的零星暖像素包进来（同条两帧高度能差 68%），既不准也不稳。
+        // 轨道横贯整条：投影限定 [a,bx]，阈值按本帧条宽自适应；小球是局部的，进不来。
+        // 扩展范围按本帧条高自适应，不写死像素；决策仍用核心 jy0/jy1/a/bx，互不污染。
+        // 联合投影：暖色核心行 + 白色轨道行都算命中，背景行不命中。
+        // 暖色行必然命中，轨道行时有时无也不会让上沿跳；gap=1 不许跳过背景连到地面。
+        // 限幅按本帧条高/条宽自适应，白边厚度相对条高稳定，不写死像素。
+        int[] tr = componentRowProfile(argb, w, h, a, bx + 1);
+        int thrR = Math.max(2, Math.round(0.55f * barW));
+        int upLim = Math.max(2, Math.round(0.60f * bandH));
+        int dnLim = Math.max(2, Math.round(0.35f * bandH));
+        int[] yr = componentRun(tr, rrun, thrR, 1, upLim, dnLim);
+        float ny0 = (float) yr[0] / h, ny1 = (float) (yr[1] + 1) / h;
+
+        int[] tc = componentColProfile(argb, w, h, jy0, jy1);
+        int thrC = Math.max(2, Math.round(0.45f * bandH));
+        int sideLim = Math.max(2, Math.round(0.12f * barW));
+        int[] xr = componentRun(tc, run, thrC, 1, sideLim, sideLim);
+        float nx0 = (float) xr[0] / w, nx1 = (float) (xr[1] + 1) / w;
+        if (sVY0 < 0f) {
+            sVY0 = ny0; sVY1 = ny1; sVX0 = nx0; sVX1 = nx1;
+        } else {
+            // 判定条上下沿在游戏里固定不动（小球左右扫、橙段变窄都不改它），
+            // 白边受发光/压缩时有时无 → 行带用重平滑压住逐帧跳。
+            // 横段会随橙段变窄而改，用轻平滑保证跟得上。
+            sVY0 = 0.25f * ny0 + 0.75f * sVY0;
+            sVY1 = 0.25f * ny1 + 0.75f * sVY1;
+            sVX0 = 0.60f * nx0 + 0.40f * sVX0;
+            sVX1 = 0.60f * nx1 + 0.40f * sVX1;
+        }
+        // 绘制框只做平滑，决策仍用核心量测 a/bx，互不污染。
+        o.judgeY0 = sVY0; o.judgeY1 = Math.max(sVY0 + 0.02f, sVY1);
+        int va = Math.round(sVX0 * w);
+        int vbx = Math.max(va, Math.round(sVX1 * w) - 1);
 
         // 2) 橙段：只在条带内取，且要求「实心列带」。火焰是零散小团，列命中稀疏，
         //    绝对行数阈值会把它滤掉；gap 容忍判定线竖柱切开的橙段。
@@ -198,11 +249,15 @@ public final class RoiEngine {
             if (cand != null && (cand[1] - cand[0] + 1) >= Math.max(3, (int) (0.035f * barW))) orun = cand;
         }
         int ga = a, gb = a, ta = a, tb = bx + 1;
+        int gva = a, gvb = a;                          // 橙段外接，只给绘制
         BarMode mode;
         if (orun == null) {
             mode = BarMode.YELLOW_ONLY;                 // 黄色消失/无橙：允许点整条黄
         } else {
             ga = a + orun[0]; gb = a + orun[1] + 1;
+            int loO = Math.max(1, Math.round(0.10f * omax));
+            int[] ov = outerRun(op, orun, loO, greatGap, Math.max(4, (int) (0.10f * w)));
+            gva = a + ov[0]; gvb = a + ov[1] + 1;
             if ((gb - ga) >= 0.85f * barW) { mode = BarMode.FULL_ORANGE; ta = a; tb = bx + 1; }
             else { mode = BarMode.NORMAL; ta = ga; tb = gb; }
         }
@@ -213,21 +268,36 @@ public final class RoiEngine {
         int py1 = Math.max(1, jy0);
         float px = -1f;
         int[] rpBall = profile(argb, w, h, 0, py1, K_RING, 0, w);
+        // 阈值按本帧金环峰相对自适应（跨分辨率稳），夹到带高上限防发光抬高；
+        // 多候选段选离上一帧最近的，折返不锁死窗口，单帧忽隐忽现由软选择兜住。
         int rbmax = max(rpBall);
-        if (rbmax >= 2) {
-            int[] seg = longestRun(where(rpBall, 0.30f * rbmax), 3);
-            if (seg != null) {
-                float ringCx = (seg[0] + seg[1]) / 2f / w;
-                int g0 = Math.max(0, (int) (ringCx * w) - (int) (0.10f * w));
-                int g1 = Math.min(w, (int) (ringCx * w) + (int) (0.10f * w));
-                int[] hp = profile(argb, w, h, 0, py1, K_HAMMER, g0, g1);
-                if (max(hp) >= 2) {
-                    long sx = 0; int tot = 0;
-                    for (int i = 0; i < hp.length; ++i) { sx += (long) (g0 + i) * hp[i]; tot += hp[i]; }
-                    px = (float) sx / tot / w;
-                } else {
-                    px = ringCx;              // 白锤被火焰短暂遮住，退回环心
-                }
+        int ballThr = (int) clamp(Math.round(0.20f * rbmax), 2f, Math.max(2f, 0.35f * py1));
+        int[] bidx = where(rpBall, ballThr);
+        int[] best = null;
+        float bestScore = Float.MAX_VALUE;
+        int bi = 0;
+        while (bi < bidx.length) {
+            int bj = bi;
+            while (bj + 1 < bidx.length && bidx[bj + 1] - bidx[bj] <= 4) bj++;
+            int segW = bidx[bj] - bidx[bi] + 1;
+            if (segW <= 0.20f * w + 4) {
+                float c = (bidx[bi] + bidx[bj]) / 2f / w;
+                float score = (lastX >= 0f && miss <= 3) ? Math.abs(c - lastX) : -(float) segW;
+                if (score < bestScore) { bestScore = score; best = new int[]{bidx[bi], bidx[bj]}; }
+            }
+            bi = bj + 1;
+        }
+        if (best != null) {
+            float ringCx = (best[0] + best[1]) / 2f / w;
+            int g0 = Math.max(0, (int) (ringCx * w) - (int) (0.10f * w));
+            int g1 = Math.min(w, (int) (ringCx * w) + (int) (0.10f * w));
+            int[] hp = profile(argb, w, h, 0, py1, K_HAMMER, g0, g1);
+            if (max(hp) >= 2) {
+                long sx = 0; int tot = 0;
+                for (int i = 0; i < hp.length; ++i) { sx += (long) (g0 + i) * hp[i]; tot += hp[i]; }
+                px = (float) sx / tot / w;
+            } else {
+                px = ringCx;              // 白锤被火焰短暂遮住，退回环心
             }
         }
 
@@ -235,24 +305,45 @@ public final class RoiEngine {
         if (!structureOK(a, bx, jy0, jy1, w, h, px, hasTrack)) {
             o.reject = true; o.hold = true; o.ok = false; o.pointerConf = 0f;
             lastX = -1f; lastV = 0f; lastT = -1L; miss = 0;
+            sVY0 = -1f; sVY1 = -1f; sVX0 = -1f; sVX1 = -1f;
             return o;
         }
 
+        // 模式迟滞：首帧直接采用；之后连续 2 帧一致才切，切换未确认时可点区取新旧交集。
+        if (stableMode == null) { stableMode = mode; modeCand = mode; modeCandCnt = 0; }
+        else if (mode == stableMode) { modeCand = mode; modeCandCnt = 0; }
+        else {
+            if (modeCand != mode) { modeCand = mode; modeCandCnt = 1; }
+            else modeCandCnt++;
+            if (modeCandCnt >= 2) { stableMode = mode; modeCandCnt = 0; }
+        }
+        BarMode eff = stableMode;
+
+        int na = a, nb = bx + 1;
+        if (mode == BarMode.NORMAL) { na = ga; nb = gb; }
+        int ea = a, eb = bx + 1;
+        if (eff == BarMode.NORMAL) { ea = ga; eb = gb; }
+        int ca = Math.max(na, ea), cb = Math.min(nb, eb);
+        if (cb < ca) cb = ca;
         o.ok = true;
-        o.barMode = mode;
-        o.tapX0 = (float) ta / w; o.tapX1 = (float) tb / w;
-        if (mode == BarMode.YELLOW_ONLY) {
+        o.barMode = eff;
+        o.tapX0 = (float) ca / w; o.tapX1 = (float) cb / w;
+
+        float vga = (float) Math.max(gva, va) / w;
+        float vgb = (float) Math.min(gvb, vbx + 1) / w;
+        if (vgb < vga) vgb = vga;
+        if (eff == BarMode.YELLOW_ONLY) {
             o.greatX0 = 0f; o.greatX1 = 0f; o.greatW = 0f;
-            for (int i = 0; i < 3; ++i) { o.zoneType[i] = 1; o.zoneX0[i] = (float) a / w; o.zoneX1[i] = (float) (bx + 1) / w; }
+            for (int i = 0; i < 3; ++i) { o.zoneType[i] = 1; o.zoneX0[i] = (float) va / w; o.zoneX1[i] = (float) (vbx + 1) / w; }
         } else {
-            o.greatX0 = (float) ga / w; o.greatX1 = (float) gb / w;
-            o.greatW  = (float) (gb - ga) / w;
-            if (mode == BarMode.FULL_ORANGE) {
-                for (int i = 0; i < 3; ++i) { o.zoneType[i] = 0; o.zoneX0[i] = (float) a / w; o.zoneX1[i] = (float) (bx + 1) / w; }
+            o.greatX0 = vga; o.greatX1 = vgb;
+            o.greatW  = vgb - vga;
+            if (eff == BarMode.FULL_ORANGE) {
+                for (int i = 0; i < 3; ++i) { o.zoneType[i] = 0; o.zoneX0[i] = (float) va / w; o.zoneX1[i] = (float) (vbx + 1) / w; }
             } else {
-                o.zoneType[0] = 1; o.zoneX0[0] = (float) a / w;  o.zoneX1[0] = (float) ga / w;
-                o.zoneType[1] = 0; o.zoneX0[1] = (float) ga / w; o.zoneX1[1] = (float) gb / w;
-                o.zoneType[2] = 1; o.zoneX0[2] = (float) gb / w; o.zoneX1[2] = (float) (bx + 1) / w;
+                o.zoneType[0] = 1; o.zoneX0[0] = (float) va / w;  o.zoneX1[0] = vga;
+                o.zoneType[1] = 0; o.zoneX0[1] = vga;              o.zoneX1[1] = vgb;
+                o.zoneType[2] = 1; o.zoneX0[2] = vgb;              o.zoneX1[2] = (float) (vbx + 1) / w;
             }
         }
 
@@ -261,7 +352,10 @@ public final class RoiEngine {
         if (lastX >= 0f && lastT >= 0L && nowMs > lastT) {
             float dt = (nowMs - lastT) / 1000f;
             float v = clamp((px - lastX) / dt, -12f, 12f);
-            o.pointerVel = 0.80f * v + 0.20f * lastV;
+            vHist[vHistN % 3] = v; vHistN++;
+            float vm = median3(vHist, Math.min(vHistN, 3));
+            float target = 0.80f * vm + 0.20f * lastV;
+            o.pointerVel = clamp(target, lastV - 8f, lastV + 8f);
         }
         lastV = o.pointerVel; lastX = px; lastT = nowMs; miss = 0;
         o.pointerX = px; o.pointerConf = 0.95f; o.predicted = false;
@@ -353,6 +447,9 @@ public final class RoiEngine {
                 if (o.paperEvent == PaperEvent.DISAPPEARED) {
                     // 清速度基准，否则恢复首帧会拿弹窗前旧位置算提前量。
                     lastX = -1f; lastV = 0f; lastT = -1L; miss = 0;
+                    stableMode = null; modeCand = BarMode.NORMAL; modeCandCnt = 0;
+                    vHistN = 0; vHist[0] = 0f; vHist[1] = 0f; vHist[2] = 0f;
+                    sVY0 = -1f; sVY1 = -1f; sVX0 = -1f; sVX1 = -1f;
                 }
             }
         }
@@ -421,6 +518,84 @@ public final class RoiEngine {
         return new int[]{bs, be};
     }
     private static float clamp(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+    /** 像素级外接：只把「本帧确实有像素」的列/行包进来，最多容忍 gap 个空列。
+     *  记录最后一个命中位置，避免把 gap 容忍吃进的空隙误当成边界。 */
+    private static int[] outerRun(int[] p, int[] core, int lo, int gap, int maxExpand) {
+        int L = core[0], lastL = L, bad = 0;
+        for (int i = 0; i < maxExpand && L > 0; ++i) {
+            L--;
+            if (p[L] >= lo) { lastL = L; bad = 0; }
+            else if (++bad > gap) break;
+        }
+        L = Math.min(core[0], lastL);
+        int R = core[1], lastR = R;
+        bad = 0;
+        for (int i = 0; i < maxExpand && R < p.length - 1; ++i) {
+            R++;
+            if (p[R] >= lo) { lastR = R; bad = 0; }
+            else if (++bad > gap) break;
+        }
+        R = Math.max(core[1], lastR);
+        return new int[]{L, R};
+    }
+
+    /** 组件行投影：限定 [x0,x1)，暖色核心 + 白色轨道都命中；横贯整条才算，局部小球进不来。 */
+    private static int[] componentRowProfile(int[] argb, int w, int h, int x0, int x1) {
+        int[] p = new int[h];
+        for (int y = 0; y < h; ++y) {
+            int row = y * w, c = 0;
+            for (int x = x0; x < x1; ++x) {
+                int v = argb[row + x];
+                int r = (v >> 16) & 255, g = (v >> 8) & 255, b = v & 255;
+                if (isOverlay(r, g, b)) continue;
+                if (isWarm(r, g, b) || isTrack(r, g, b)) c++;
+            }
+            p[y] = c;
+        }
+        return p;
+    }
+    private static int[] componentColProfile(int[] argb, int w, int h, int y0, int y1) {
+        int[] p = new int[w];
+        for (int x = 0; x < w; ++x) {
+            int c = 0;
+            for (int y = y0; y < y1; ++y) {
+                int v = argb[y * w + x];
+                int r = (v >> 16) & 255, g = (v >> 8) & 255, b = v & 255;
+                if (isOverlay(r, g, b)) continue;
+                if (isWarm(r, g, b) || isTrack(r, g, b)) c++;
+            }
+            p[x] = c;
+        }
+        return p;
+    }
+    /** 组件外接：从核心向上下各自扩到最后一个命中，容忍 gap 空洞，范围独立限幅。 */
+    private static int[] componentRun(int[] p, int[] core, int lo, int gap, int upLim, int dnLim) {
+        int L = core[0], lastL = L, bad = 0;
+        for (int i = 0; i < upLim && L > 0; ++i) {
+            L--;
+            if (p[L] >= lo) { lastL = L; bad = 0; }
+            else if (++bad > gap) break;
+        }
+        L = Math.min(core[0], lastL);
+        int R = core[1], lastR = R;
+        bad = 0;
+        for (int i = 0; i < dnLim && R < p.length - 1; ++i) {
+            R++;
+            if (p[R] >= lo) { lastR = R; bad = 0; }
+            else if (++bad > gap) break;
+        }
+        R = Math.max(core[1], lastR);
+        return new int[]{L, R};
+    }
+
+    private static float median3(float[] v, int n) {
+        if (n <= 0) return 0f;
+        if (n == 1) return v[0];
+        if (n == 2) return 0.5f * (v[0] + v[1]);
+        float a = v[0], b = v[1], c = v[2];
+        return Math.max(Math.min(a, b), Math.min(Math.max(a, b), c));
+    }
 
     private Result predict(Result o, long nowMs) {
         // 小球被火焰/发光短暂遮住 ≤3 帧用速度外推，超过才 conf=0 交 WAIT。
