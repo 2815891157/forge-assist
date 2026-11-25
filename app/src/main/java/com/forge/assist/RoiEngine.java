@@ -41,6 +41,8 @@ public final class RoiEngine {
         public float pointerX;                   // 判定线 x = 白锤/小圆球中心
         public float pointerConf;                // 0 / 0.70(外推) / 0.95(实测)
         public float pointerVel;
+        public float pointerAcc;                // 归一化/秒²，加速段提前量与外推用
+        public long   sampleMs;                 // 采样时刻，绘制层补偿显示延迟
         public boolean predicted;
         public float barFill;
         public PaperSignal paper;
@@ -120,11 +122,14 @@ public final class RoiEngine {
     private BarMode stableMode = null;
     private BarMode modeCand = BarMode.NORMAL;
     private int modeCandCnt = 0;
-    // 速度 3 帧中值，抗单帧尖峰。
-    private final float[] vHist = new float[3];
-    private int vHistN = 0;
-    // 绘制外接框的跨帧基准（归一化）。像素级外接会随渐变/圆角逐帧跳，EMA 压住抖动。
-    private float sVY0 = -1f, sVY1 = -1f, sVX0 = -1f, sVX1 = -1f;
+    private float lastA = 0f;                 // 加速度
+    // 判定条上下沿一局里固定：前 8 帧取中位数锁定，之后整局不再重画，
+    // 圆角轮廓不会忽长忽短。重框选 / 重开局由 reset() 清空。
+    private float lockY0 = -1f, lockY1 = -1f;
+    private final float[] yBuf0 = new float[8], yBuf1 = new float[8];
+    private int yBufN = 0;
+    // 横段（橙段会变窄）仍轻平滑。
+    private float sVX0 = -1f, sVX1 = -1f;
     private boolean paperVisible = false;
     private int paperPending = 0;
     private boolean paperPendingVal = false;
@@ -135,10 +140,10 @@ public final class RoiEngine {
 
     /** 重新框选 / 重开一局时调。 */
     public void reset() {
-        lastX = -1f; lastV = 0f; lastT = -1L; miss = 0;
+        lastX = -1f; lastV = 0f; lastA = 0f; lastT = -1L; miss = 0;
         stableMode = null; modeCand = BarMode.NORMAL; modeCandCnt = 0;
-        vHistN = 0; vHist[0] = 0f; vHist[1] = 0f; vHist[2] = 0f;
-        sVY0 = -1f; sVY1 = -1f; sVX0 = -1f; sVX1 = -1f;
+        lockY0 = -1f; lockY1 = -1f; yBufN = 0;
+        sVX0 = -1f; sVX1 = -1f;
         paperVisible = false; paperPending = 0; paperPendingVal = false;
     }
 
@@ -149,6 +154,7 @@ public final class RoiEngine {
     /** 每帧一次。 */
     public Result feed(int[] argb, int w, int h, long nowMs) {
         Result o = new Result();
+        o.sampleMs = nowMs;
         if (argb == null || argb.length < w * h || w < 8 || h < 8) {
             o.paper = currentPaper();   // 异常帧维持上一电平
             return o;
@@ -156,6 +162,7 @@ public final class RoiEngine {
 
         int warmCnt = 0, paperCnt = 0, sum = 0;
         int[] rowPaper = new int[h];
+        int[] rowWarm = new int[h];
         for (int y = 0; y < h; ++y) {
             int row = y * w;
             for (int x = 0; x < w; ++x) {
@@ -163,14 +170,14 @@ public final class RoiEngine {
                 int r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
                 sum += r + g + b;
                 if (isOverlay(r, g, b)) continue;
-                if (isWarm(r, g, b)) warmCnt++;
+                if (isWarm(r, g, b)) { warmCnt++; rowWarm[y]++; }
                 if (isPaper(r, g, b)) { paperCnt++; rowPaper[y]++; }
             }
         }
         float meanBrightness = sum / (3f * w * h);
 
         // 必须早于所有提前 return，保证每帧都带回电平。
-        applyPaper(o, paperCnt, rowPaper, w, h);
+        applyPaper(o, paperCnt, rowPaper, rowWarm, w, h);
 
         // 米白在（含防抖未翻电平的那帧）→ 挂起。消失帧会继续往下量判定条。
         if (o.paper == PaperSignal.PAPER_VISIBLE || o.hold) {
@@ -221,19 +228,17 @@ public final class RoiEngine {
         int sideLim = Math.max(2, Math.round(0.12f * barW));
         int[] xr = componentRun(tc, run, thrC, 1, sideLim, sideLim);
         float nx0 = (float) xr[0] / w, nx1 = (float) (xr[1] + 1) / w;
-        if (sVY0 < 0f) {
-            sVY0 = ny0; sVY1 = ny1; sVX0 = nx0; sVX1 = nx1;
-        } else {
-            // 判定条上下沿在游戏里固定不动（小球左右扫、橙段变窄都不改它），
-            // 白边受发光/压缩时有时无 → 行带用重平滑压住逐帧跳。
-            // 横段会随橙段变窄而改，用轻平滑保证跟得上。
-            sVY0 = 0.25f * ny0 + 0.75f * sVY0;
-            sVY1 = 0.25f * ny1 + 0.75f * sVY1;
-            sVX0 = 0.60f * nx0 + 0.40f * sVX0;
-            sVX1 = 0.60f * nx1 + 0.40f * sVX1;
+        // 上下沿：前 8 帧取中位数锁定，之后整局输出常量。逐帧重画会让圆角轮廓
+        // 忽长忽短（列范围/横贯阈值随橙段变窄、小球扫过而变）。横段仍轻平滑。
+        if (lockY0 < 0f) {
+            yBuf0[yBufN] = ny0; yBuf1[yBufN] = ny1; yBufN++;
+            if (yBufN >= 8) { lockY0 = medianN(yBuf0, 8); lockY1 = medianN(yBuf1, 8); }
         }
-        // 绘制框只做平滑，决策仍用核心量测 a/bx，互不污染。
-        o.judgeY0 = sVY0; o.judgeY1 = Math.max(sVY0 + 0.02f, sVY1);
+        if (sVX0 < 0f) { sVX0 = nx0; sVX1 = nx1; }
+        else { sVX0 = 0.60f * nx0 + 0.40f * sVX0; sVX1 = 0.60f * nx1 + 0.40f * sVX1; }
+        float outY0 = (lockY0 < 0f) ? ny0 : lockY0;
+        float outY1 = (lockY0 < 0f) ? ny1 : lockY1;
+        o.judgeY0 = outY0; o.judgeY1 = Math.max(outY0 + 0.02f, outY1);
         int va = Math.round(sVX0 * w);
         int vbx = Math.max(va, Math.round(sVX1 * w) - 1);
 
@@ -268,44 +273,57 @@ public final class RoiEngine {
         int py1 = Math.max(1, jy0);
         float px = -1f;
         int[] rpBall = profile(argb, w, h, 0, py1, K_RING, 0, w);
-        // 阈值按本帧金环峰相对自适应（跨分辨率稳），夹到带高上限防发光抬高；
-        // 多候选段选离上一帧最近的，折返不锁死窗口，单帧忽隐忽现由软选择兜住。
         int rbmax = max(rpBall);
-        int ballThr = (int) clamp(Math.round(0.20f * rbmax), 2f, Math.max(2f, 0.35f * py1));
-        int[] bidx = where(rpBall, ballThr);
-        int[] best = null;
-        float bestScore = Float.MAX_VALUE;
-        int bi = 0;
-        while (bi < bidx.length) {
-            int bj = bi;
-            while (bj + 1 < bidx.length && bidx[bj + 1] - bidx[bj] <= 4) bj++;
-            int segW = bidx[bj] - bidx[bi] + 1;
-            if (segW <= 0.20f * w + 4) {
-                float c = (bidx[bi] + bidx[bj]) / 2f / w;
-                float score = (lastX >= 0f && miss <= 3) ? Math.abs(c - lastX) : -(float) segW;
-                if (score < bestScore) { bestScore = score; best = new int[]{bidx[bi], bidx[bj]}; }
+        if (rbmax >= 2) {
+            // 阈值按带高固定，不随 rbmax 漂：发光/火焰抬高峰值会让真球段忽隐忽现。
+            int ballThr = (int) clamp(Math.round(0.12f * py1), 2f, Math.max(2f, 0.30f * py1));
+            int[] bidx = where(rpBall, ballThr);
+            // 旧版按"离上一帧位置最近"选段：速度越来越快时真实段离 lastX 很远，
+            // 会被背景亮团抢走，正是后期追不上的根因。改用速度+加速度预测位置选段。
+            float dtSel = (lastT >= 0L) ? Math.min(0.2f, Math.max(0f, (nowMs - lastT) / 1000f)) : 0f;
+            float predX = (lastX >= 0f && miss <= 3)
+                ? clamp(lastX + lastV * dtSel + 0.5f * lastA * dtSel * dtSel, -0.2f, 1.2f)
+                : -1f;
+            float reach = Math.abs(lastV) * dtSel + 0.18f;
+            int[] best = null;
+            float bestScore = Float.MAX_VALUE;
+            int bi = 0;
+            while (bi < bidx.length) {
+                int bj = bi;
+                while (bj + 1 < bidx.length && bidx[bj + 1] - bidx[bj] <= 4) bj++;
+                int segW = bidx[bj] - bidx[bi] + 1;
+                if (segW <= 0.20f * w + 4) {
+                    float c = (bidx[bi] + bidx[bj]) / 2f / w;
+                    float score;
+                    if (predX >= 0f) {
+                        float d = Math.abs(c - predX);
+                        score = d + (d > reach ? 0.5f : 0f);
+                    } else score = -(float) segW;
+                    if (score < bestScore) { bestScore = score; best = new int[]{bidx[bi], bidx[bj]}; }
+                }
+                bi = bj + 1;
             }
-            bi = bj + 1;
-        }
-        if (best != null) {
-            float ringCx = (best[0] + best[1]) / 2f / w;
-            int g0 = Math.max(0, (int) (ringCx * w) - (int) (0.10f * w));
-            int g1 = Math.min(w, (int) (ringCx * w) + (int) (0.10f * w));
-            int[] hp = profile(argb, w, h, 0, py1, K_HAMMER, g0, g1);
-            if (max(hp) >= 2) {
-                long sx = 0; int tot = 0;
-                for (int i = 0; i < hp.length; ++i) { sx += (long) (g0 + i) * hp[i]; tot += hp[i]; }
-                px = (float) sx / tot / w;
-            } else {
-                px = ringCx;              // 白锤被火焰短暂遮住，退回环心
+            if (best != null) {
+                float ringCx = (best[0] + best[1]) / 2f / w;
+                int g0 = Math.max(0, (int) (ringCx * w) - (int) (0.10f * w));
+                int g1 = Math.min(w, (int) (ringCx * w) + (int) (0.10f * w));
+                int[] hp = profile(argb, w, h, 0, py1, K_HAMMER, g0, g1);
+                if (max(hp) >= 2) {
+                    long sx = 0; int tot = 0;
+                    for (int i = 0; i < hp.length; ++i) { sx += (long) (g0 + i) * hp[i]; tot += hp[i]; }
+                    px = (float) sx / tot / w;
+                } else {
+                    px = ringCx;          // 白锤被火焰短暂遮住，退回环心
+                }
             }
         }
 
         boolean hasTrack = lastX >= 0f && miss <= 3 && lastT >= 0L;
         if (!structureOK(a, bx, jy0, jy1, w, h, px, hasTrack)) {
             o.reject = true; o.hold = true; o.ok = false; o.pointerConf = 0f;
-            lastX = -1f; lastV = 0f; lastT = -1L; miss = 0;
-            sVY0 = -1f; sVY1 = -1f; sVX0 = -1f; sVX1 = -1f;
+            lastX = -1f; lastV = 0f; lastA = 0f; lastT = -1L; miss = 0;
+            // 喂错/遮挡帧不清行带锁定：判定条还在原位，重锁只会让轮廓跳一下。
+            sVX0 = -1f; sVX1 = -1f;
             return o;
         }
 
@@ -347,17 +365,19 @@ public final class RoiEngine {
             }
         }
 
-        // 4) 速度：旧 0.45/0.55 把真实速度砍掉约一半，71ms 提前量严重滞后。
+        // 4) 速度：3 帧中值 + 0.20 重平滑 + ±8 硬限幅会把加速段砍掉一半，
+        //    71ms 提前量因此严重滞后，速度越快错得越多。改成快速平滑 + 加速度项。
         if (px < 0f) { miss++; return predict(o, nowMs); }
         if (lastX >= 0f && lastT >= 0L && nowMs > lastT) {
             float dt = (nowMs - lastT) / 1000f;
-            float v = clamp((px - lastX) / dt, -12f, 12f);
-            vHist[vHistN % 3] = v; vHistN++;
-            float vm = median3(vHist, Math.min(vHistN, 3));
-            float target = 0.80f * vm + 0.20f * lastV;
-            o.pointerVel = clamp(target, lastV - 8f, lastV + 8f);
+            float v = clamp((px - lastX) / dt, -20f, 20f);
+            o.pointerVel = clamp(0.75f * v + 0.25f * lastV, -20f, 20f);
+            float acc = (v - lastV) / Math.max(dt, 0.001f);
+            o.pointerAcc = clamp(0.60f * acc + 0.40f * lastA, -80f, 80f);
+        } else {
+            o.pointerAcc = 0f;
         }
-        lastV = o.pointerVel; lastX = px; lastT = nowMs; miss = 0;
+        lastA = o.pointerAcc; lastV = o.pointerVel; lastX = px; lastT = nowMs; miss = 0;
         o.pointerX = px; o.pointerConf = 0.95f; o.predicted = false;
 
         // 5) BAR_FILL：避开上方蓝灰底衬与下方地面浅青，只取 0.745h~0.95h。
@@ -396,12 +416,13 @@ public final class RoiEngine {
         if (r == null || r.reject || r.hold || !r.ok || r.pointerConf <= 0f) return false;
         if (r.paper == PaperSignal.PAPER_VISIBLE) return false;
         if (r.tapX1 <= r.tapX0) return false;
-        float pred = r.pointerX + r.pointerVel * (leadMs / 1000f);
+        float t = leadMs / 1000f;
+        float pred = r.pointerX + r.pointerVel * t + 0.5f * r.pointerAcc * t * t;
         return pred >= r.tapX0 && pred <= r.tapX1;
     }
 
     /** 填 paper 电平 + 翻转事件；用最长连续米白行带判定。 */
-    private void applyPaper(Result o, int paperCnt, int[] rowPaper, int w, int h) {
+    private void applyPaper(Result o, int paperCnt, int[] rowPaper, int[] rowWarm, int w, int h) {
         float ratio = (float) paperCnt / (w * h);
         o.paperRatio = ratio;
 
@@ -425,7 +446,14 @@ public final class RoiEngine {
             band = (float) c / (len * w);
         }
         int minRows = Math.max(PAPER_MIN_ROWS, Math.round(PAPER_ROWS_FRAC * h));
-        boolean hit = len >= minRows && band >= PAPER_BAND_T;
+        // 弹窗纸片会盖住判定条：判定条仍在（下半部横贯的暖色行带）却出现"米白带"，
+        // 必是背景/火焰/余温误报。纸片上的橙色装饰在上半部，不算判定条，不抑制正例。
+        int[] wi = where(rowWarm, Math.max(1, Math.round(0.12f * w)));
+        int[] wr = longestRun(wi, 2);
+        boolean barAlive = wr != null
+            && (wr[1] - wr[0] + 1) >= 2
+            && (wr[0] + wr[1]) / 2f >= 0.40f * h;
+        boolean hit = len >= minRows && band >= PAPER_BAND_T && !barAlive;
 
         if (hit == paperVisible) {
             paperPending = 0;
@@ -446,10 +474,10 @@ public final class RoiEngine {
                              : PaperEvent.NONE;
                 if (o.paperEvent == PaperEvent.DISAPPEARED) {
                     // 清速度基准，否则恢复首帧会拿弹窗前旧位置算提前量。
-                    lastX = -1f; lastV = 0f; lastT = -1L; miss = 0;
+                    lastX = -1f; lastV = 0f; lastA = 0f; lastT = -1L; miss = 0;
                     stableMode = null; modeCand = BarMode.NORMAL; modeCandCnt = 0;
-                    vHistN = 0; vHist[0] = 0f; vHist[1] = 0f; vHist[2] = 0f;
-                    sVY0 = -1f; sVY1 = -1f; sVX0 = -1f; sVX1 = -1f;
+                    lockY0 = -1f; lockY1 = -1f; yBufN = 0;
+                    sVX0 = -1f; sVX1 = -1f;
                 }
             }
         }
@@ -589,6 +617,17 @@ public final class RoiEngine {
         return new int[]{L, R};
     }
 
+    private static float medianN(float[] v, int n) {
+        float[] t = new float[n];
+        System.arraycopy(v, 0, t, 0, n);
+        for (int i = 1; i < n; ++i) {
+            float k = t[i]; int j = i - 1;
+            while (j >= 0 && t[j] > k) { t[j + 1] = t[j]; j--; }
+            t[j + 1] = k;
+        }
+        return t[n / 2];
+    }
+
     private static float median3(float[] v, int n) {
         if (n <= 0) return 0f;
         if (n == 1) return v[0];
@@ -601,14 +640,14 @@ public final class RoiEngine {
         // 小球被火焰/发光短暂遮住 ≤3 帧用速度外推，超过才 conf=0 交 WAIT。
         if (lastX >= 0f && miss <= 3 && lastT >= 0L) {
             float dt = Math.max(0f, (nowMs - lastT) / 1000f);
-            o.pointerX = clamp(lastX + lastV * dt, 0f, 1f);
+            o.pointerX = clamp(lastX + lastV * dt + 0.5f * lastA * dt * dt, 0f, 1f);
             o.pointerConf = 0.70f;
-            o.pointerVel = lastV;
+            o.pointerVel = lastV; o.pointerAcc = lastA;
             o.predicted = true;
         } else {
             // 失锁不归零：保留上次位置，避免绘制层/上层看到 x=0 的突变（视觉上像卡在框左边）。
             if (lastX >= 0f) o.pointerX = lastX;
-            o.pointerConf = 0f;
+            o.pointerConf = 0f; o.pointerAcc = 0f;
         }
         return o;
     }

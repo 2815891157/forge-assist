@@ -7,6 +7,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.os.SystemClock
 import android.view.View
 
 /**
@@ -105,10 +106,14 @@ class RoiDrawOverlay(context: Context) : View(context) {
         canvas.restore()
         canvas.drawPath(barPath, barOutline)
 
-        // 判定线双层描边：深色粗底 + 青色细线，叠在任何色块上都清晰，
-        // 不会被半透明判定条色块「吃掉」。conf=0 时不画，避免线钉在框左边看着像卡住。
+        // 判定线双层描边：深色粗底 + 青色细线，叠在任何色块上都清晰。
+        // 采样 → 主线程 post → invalidate → VSync 有 20~40ms 延迟；高速时按
+        // 速度/加速度补到"真正显示的时刻"，否则画出的线永远落后一截。
         if (r.pointerConf > 0f) {
-            val x = sx(r.pointerX)
+            val lag = if (r.sampleMs > 0L)
+                Math.min(0.050f, (SystemClock.elapsedRealtime() - r.sampleMs) / 1000f) else 0f
+            val shown = r.pointerX + r.pointerVel * lag + 0.5f * r.pointerAcc * lag * lag
+            val x = sx(Math.max(0f, Math.min(1f, shown)))
             canvas.drawLine(x, by0, x, by1, ptrHalo)
             canvas.drawLine(x, by0, x, by1, ptrPaint)
         }
