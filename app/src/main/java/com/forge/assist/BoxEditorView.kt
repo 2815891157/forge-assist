@@ -68,7 +68,7 @@ class BoxEditorView(
     }
     private val hintBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = 0xC0000000.toInt()
+        color = 0xFF000000.toInt()
     }
     private val hintText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL

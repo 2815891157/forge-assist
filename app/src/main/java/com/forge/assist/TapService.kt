@@ -43,7 +43,6 @@ class TapService : AccessibilityService() {
         var tapStrokeMs: Long = 45L
 
         /** 绘制层透明度，和 CaptureService 保持一致 */
-        const val OVERLAY_ALPHA = 0.79f
 
         @Volatile
         var instance: TapService? = null
@@ -139,7 +138,7 @@ class TapService : AccessibilityService() {
                 flags,
                 android.graphics.PixelFormat.TRANSLUCENT
             )
-            lp.alpha = OVERLAY_ALPHA
+            // 同 CaptureService：窗口 alpha 必须为 1，否则纯色调试线被混色后无法从裁图扣除。
             CaptureService.excludeFromCapture(lp)
             wm.addView(view, lp)
             drawWm = wm

@@ -11,12 +11,13 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.abs
 
-/** 悬浮控制：开始/暂停、框位编辑、时间条标定、关闭；整条可拖动。 */
+/** 悬浮控制：开始/暂停、「标」=框位编辑、「框开/框关」=绘制显隐、关闭；整条可拖动。 */
 class ControlPanel(
     context: Context,
     private val onToggle: () -> Unit,
     private val onClose: () -> Unit,
     private val onBoxToggle: () -> Unit,
+    private val onDrawToggle: () -> Unit,
     private val onCalibrate: () -> Unit,
 ) : LinearLayout(context) {
 
@@ -73,8 +74,11 @@ class ControlPanel(
         }
 
         ball = circleButton("▶", 44) { onToggle() }
-        calBtn = circleButton("标", 34) { onCalibrate() }.apply { textSize = 12f }
-        boxBtn = circleButton("框开", 40) { onBoxToggle() }.apply { textSize = 11f }
+        // 「标」单击 = 打开框位/标记编辑界面；长按才做时间条标定（功能不丢，但不占单击）。
+        calBtn = circleButton("标", 34) { onBoxToggle() }.apply { textSize = 12f }
+        calBtn.setOnLongClickListener { onCalibrate(); true }
+        // 「框开/框关」只控制绘制层显隐，不再打开编辑界面。
+        boxBtn = circleButton("框关", 40) { onDrawToggle() }.apply { textSize = 11f }
         close = circleButton("✕", 34) { onClose() }
         status = TextView(context).apply {
             text = "未开始"
@@ -102,9 +106,10 @@ class ControlPanel(
         status.setTextColor(if (error) Color.parseColor("#FF8A80") else Color.WHITE)
     }
 
-    fun setBoxEnabled(editing: Boolean) {
-        boxBtn.text = if (editing) "框关" else "框开"
-        boxBtn.setTextColor(if (editing) Color.parseColor("#80CBC4") else Color.WHITE)
+    /** visible=true → 当前显示中，按钮写「框关」；隐藏时写「框开」。 */
+    fun setDrawEnabled(visible: Boolean) {
+        boxBtn.text = if (visible) "框关" else "框开"
+        boxBtn.setTextColor(if (visible) Color.WHITE else Color.parseColor("#80CBC4"))
     }
 
     private fun circleButton(label: String, sizeDp: Int, action: () -> Unit): TextView =

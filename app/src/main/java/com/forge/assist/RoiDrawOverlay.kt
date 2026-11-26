@@ -42,11 +42,6 @@ class RoiDrawOverlay(context: Context) : View(context) {
         color = 0xFF00FF00.toInt()
         strokeWidth = 2f * dp
     }
-    private val ptrHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = 0xE0002030.toInt()
-        strokeWidth = 7f * dp
-    }
     private val ptrPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         color = Color.CYAN
@@ -54,7 +49,7 @@ class RoiDrawOverlay(context: Context) : View(context) {
     }
     private val hintBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = 0xC0000000.toInt()
+        color = 0xFF000000.toInt()   // 不透明：半透明混合色扣不掉，会污染裁图
     }
     private val hintText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -108,9 +103,16 @@ class RoiDrawOverlay(context: Context) : View(context) {
         if (showBar) {
             canvas.save()
             canvas.clipPath(barPath)
+            // 引擎的 zoneX0/1[1] 是 outerRun 放宽过的 GREAT 可视化区间（vga/vgb），
+            // 比真实橙段 ga/gb 宽，画出来就会往右盖到右边黄段上 —— 用户看到的
+            // 「左边紫线、右边黄线、刚好套在右边黄色块」就是它。
+            // NORMAL 模式改用真实点击区间 tapX0/tapX1（= ga/gb），三段边界统一。
+            val normal = r.zoneType.size == 3 && r.zoneType[0] == 1f && r.zoneType[1] == 0f
+            val b1 = if (normal) sx(r.tapX0) else sx(r.zoneX0[1])
+            val b2 = if (normal) sx(r.tapX1) else sx(r.zoneX1[1])
             for (i in r.zoneType.indices) {
-                val x0 = if (i == 0) bx0 else sx(r.zoneX0[i])
-                val x1 = if (i == r.zoneType.size - 1) bx1 else sx(r.zoneX1[i])
+                val x0 = when { i == 0 -> bx0; i == 1 -> b1; else -> b2 }
+                val x1 = when { i == r.zoneType.size - 1 -> bx1; i == 0 -> b1; else -> b2 }
                 val p = if (r.zoneType[i] == 0f) greatPaint else okPaint
                 canvas.drawRect(x0, y0, x1, y1, p)
             }
@@ -123,8 +125,6 @@ class RoiDrawOverlay(context: Context) : View(context) {
         if (r.pointerConf > 0f && r.pointerX >= 0f) {
             val x = sx(Math.max(0f, Math.min(1f, r.pointerX)))
             ptrPaint.alpha = 255
-            ptrHalo.alpha = 224
-            canvas.drawLine(x, by0, x, by1, ptrHalo)
             canvas.drawLine(x, by0, x, by1, ptrPaint)
         }
 

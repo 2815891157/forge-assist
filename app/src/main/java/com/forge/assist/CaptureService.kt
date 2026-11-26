@@ -46,14 +46,12 @@ class CaptureService : Service() {
         const val ACTION_SELF_CHECK = "com.forge.assist.SELF_CHECK"
         const val CHANNEL_ID = "forge_assist"
         const val NOTI_ID = 1001
-        const val OVERLAY_ALPHA = 0.79f
         const val PREF_NAME = "forge_roi"
 
         @Volatile var instance: CaptureService? = null
         @Volatile var pendingProjection: MediaProjection? = null
         @Volatile var pendingRc: Int = -1
         @Volatile var pendingData: Intent? = null
-        @Volatile var drawEnabled = false
         @Volatile var EXCLUDE_FROM_CAPTURE = true
         /** 测试开关：开启后只跑模板匹配，匹配成功就点，不走主引擎。 */
         @Volatile var templateTest = false
@@ -103,6 +101,8 @@ class CaptureService : Service() {
     private var roi = floatArrayOf(0.30f, 0.32f, 0.70f, 0.62f)
     private var cross = floatArrayOf(0.50f, 0.86f)
     @Volatile private var boxEditing = false
+    /** 「框开/框关」控制的绘制层显隐。运行时可关掉，用来验证绘制层是否被抓回裁图。 */
+    @Volatile private var drawVisible = true
 
     private var debugMode = false
     private var debugRec: DebugRecorder? = null
@@ -151,7 +151,7 @@ class CaptureService : Service() {
         when (intent?.action) {
             ACTION_TOGGLE -> toggleEngine()
             ACTION_STOP -> shutdownAll("已停止")
-            ACTION_TOGGLE_DRAW -> toggleBox()
+            ACTION_TOGGLE_DRAW -> toggleDrawVisible()
             ACTION_SELF_CHECK -> selfCheck()
             ACTION_PERMISSION_DENIED -> onCaptureDenied()
             ACTION_ACTIVATE -> {
@@ -259,6 +259,7 @@ class CaptureService : Service() {
                 onToggle = { toggleEngine() },
                 onClose = { shutdownAll("已关闭") },
                 onBoxToggle = { toggleBox() },
+                onDrawToggle = { toggleDrawVisible() },
                 onCalibrate = { calibrateBar() })
             val lp = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -301,7 +302,7 @@ class CaptureService : Service() {
     private fun updatePanel() {
         panel?.setRunning(running)
         panel?.setStatus(statusText)
-        panel?.setBoxEnabled(boxEditing)
+        panel?.setDrawEnabled(drawVisible)
     }
 
     private fun setStatus(msg: String, error: Boolean = false) {
@@ -777,7 +778,7 @@ class CaptureService : Service() {
             removeDrawOverlayNow()
             addBoxEditor()
             bringPanelToFront()
-            setStatus("编辑中：拖框盖住判定条+小球+青条，拖十字到锤按钮，再点「完成」/框关")
+            setStatus("标记/框选：拖框盖住判定条+小球+青条，拖十字到锤按钮，再点「完成」或再点「标」")
         } else {
             removeBoxEditor()
             saveRoiPrefs()
@@ -824,8 +825,16 @@ class CaptureService : Service() {
         try { wm?.removeViewImmediate(v) } catch (_: Throwable) {}
     }
 
+    /** 「框开/框关」：只切绘制层，引擎/点击/取帧照常跑。关掉后裁图里不再有任何我们画的东西。 */
+    private fun toggleDrawVisible() {
+        drawVisible = !drawVisible
+        if (drawVisible) applyDrawVisibility() else removeDrawOverlayNow()
+        setStatus(if (drawVisible) "绘制已开启" else "绘制已关闭 · 引擎继续运行")
+        updatePanel()
+    }
+
     private fun applyDrawVisibility() {
-        if (!running || boxEditing) { removeDrawOverlayNow(); return }
+        if (!running || boxEditing || !drawVisible) { removeDrawOverlayNow(); return }
         // 以前 tap 存在时只 showDraw、不移除已挂的 serviceDraw，
         // 两个不同窗口的绘制层同时存在 → 两条青线各自等自己的 VSync → 看着像"追不上"。
         removeServiceDrawOnly()
@@ -867,7 +876,9 @@ class CaptureService : Service() {
                 PixelFormat.TRANSLUCENT
             )
             lp.gravity = Gravity.TOP or Gravity.START
-            lp.alpha = OVERLAY_ALPHA
+            // 绝对不能设窗口 alpha：0.79 会把所有"纯色调试线"混成非纯色，
+            // 引擎 isOverlay / scrubDebugColors 全部扣不掉，自己画的线被抓回裁图喂引擎。
+            // View 背景是透明的，不画背景的地方本来就不遮挡画面，alpha 保持 1 是安全的。
             excludeFromCapture(lp)
             w.addView(v, lp)
             serviceDraw = v; serviceDrawParams = lp
