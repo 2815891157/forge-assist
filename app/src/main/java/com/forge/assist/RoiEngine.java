@@ -44,6 +44,7 @@ public final class RoiEngine {
         public float pointerAcc;                // 归一化/秒²，加速段提前量与外推用
         public long   sampleMs;                 // 采样时刻，绘制层补偿显示延迟
         public boolean predicted;
+        public boolean legacyPointer;            // 本帧是否走「临时测试」老版指针识别
         public float barFill;
         public PaperSignal paper;
         public PaperEvent  paperEvent;
@@ -145,6 +146,9 @@ public final class RoiEngine {
     private int lastWhiteHoldFrame = -100;
     // 横段（橙段会变窄）仍轻平滑。
     private float sVX0 = -1f, sVX1 = -1f;
+    // 临时测试：开启后判定线完全走 2.0 首版识别（K_BALL 列投影 → 0.25×峰值
+    // 最长连续段中心），不用金环/白锤双路、不预测选段、不加速度、不现代外推。
+    private boolean legacyPointer = false;
     private boolean paperVisible = false;
     private int paperPending = 0;
     private boolean paperPendingVal = false;
@@ -169,10 +173,19 @@ public final class RoiEngine {
         return paperVisible ? PaperSignal.PAPER_VISIBLE : PaperSignal.PAPER_GONE;
     }
 
+    /** 调试开关：切换后立即生效，清掉两套指针识别共用的跨帧状态。 */
+    public void setLegacyPointer(boolean on) {
+        if (legacyPointer == on) return;
+        legacyPointer = on;
+        lastX = -1f; lastV = 0f; lastA = 0f; lastT = -1L; miss = 0;
+        exX = -1f; exV = 0f; exA = 0f;
+    }
+
     /** 每帧一次。 */
     public Result feed(int[] argb, int w, int h, long nowMs) {
         Result o = new Result();
         o.sampleMs = nowMs;
+        o.legacyPointer = legacyPointer;
         frameNo++;
         if (lastFrameMs < 0L) lastFrameMs = nowMs - 17L;
         prevFrameMs = lastFrameMs;
@@ -316,11 +329,34 @@ public final class RoiEngine {
             else { mode = BarMode.NORMAL; ta = ga; tb = gb; }
         }
 
-        // 3) POINTER：白色小锤定中心，金色小圆球只用来定窗。
-        //    不用速度外推门控：判定线往复扫描，折返点外推会冲出框边把窗口带偏。
-        //    橙色火焰团 b 低，既不命中金环也不命中白锤，天然被排除。
+        // 3) POINTER：金色小球定判定线。临时测试开启时整段换成 2.0 首版原样实现。
         int py1 = Math.max(1, jy0);
         float px = -1f;
+        if (legacyPointer) {
+            // 老版先用全高 K_WARM 列投影定横段、再在横段内做行投影定条上沿，
+            // 只取 y<py1 的金色小球列投影；与现代版「先行带后横段」顺序不同，
+            // 这里完全按老版重算一遍，保证判定线 100% 是老版那颗球。
+            int[] cpAll = profile(argb, w, h, 0, h, K_WARM, 0, w);
+            int cmaxAll = max(cpAll);
+            if (cmaxAll > 0) {
+                int[] runAll = longestRun(where(cpAll, 0.25f * cmaxAll), 3);
+                if (runAll != null) {
+                    int[] rp = rowProfile(argb, w, runAll[0], runAll[1] + 1, 0);
+                    int[] rr = longestRun(where(rp, 0.22f * Math.max(1, max(rp))), 2);
+                    if (rr != null) py1 = Math.max(1, rr[0]);
+                }
+            }
+            int[] pc = profile(argb, w, h, 0, py1, K_BALL, 0, w);
+            int pmax = max(pc);
+            if (pmax > 0) {
+                int[] seg = longestRun(where(pc, 0.25f * pmax), 2);
+                if (seg != null && (seg[1] - seg[0] + 1) <= 0.20f * w) {
+                    px = (seg[0] + seg[1]) / 2f / w;
+                }
+            }
+        } else {
+        // 现代版：白色小锤定中心，金色小圆球只用来定窗。
+        // 橙色火焰团 b 低，既不命中金环也不命中白锤，天然被排除。
         int[] rpBall = profile(argb, w, h, 0, py1, K_RING, 0, w);
         int rbmax = max(rpBall);
         if (rbmax >= 2) {
@@ -362,13 +398,21 @@ public final class RoiEngine {
                 }
             }
         }
+        }
 
         boolean hasTrack = exX >= 0f;
         if (!structureOK(a, bx, jy0, jy1, w, h, px, hasTrack)) {
             // 结构拒绝也保留外推位置：绘制层据此继续画线，不冻结、不跳回 x=0。
-            stepExtrapolation(o, nowMs);
+            if (legacyPointer) {
+                // 老版没有结构守卫，不清它的 lastX/lastV/lastT，否则后续速度平滑序列
+                // 会被现代守卫截断；只清现代外推状态。
+                legacyPredict(o, nowMs);
+                exX = -1f; exV = 0f; exA = 0f;
+            } else {
+                stepExtrapolation(o, nowMs);
+                lastX = -1f; lastV = 0f; lastA = 0f; lastT = -1L; miss = 0;
+            }
             o.reject = true; o.hold = true; o.ok = false;
-            lastX = -1f; lastV = 0f; lastA = 0f; lastT = -1L; miss = 0;
             // 喂错/遮挡帧不清行带锁定：判定条还在原位，重锁只会让轮廓跳一下。
             sVX0 = -1f; sVX1 = -1f;
             return o;
@@ -415,23 +459,34 @@ public final class RoiEngine {
             }
         }
 
-        // 4) 速度：3 帧中值 + 0.20 重平滑 + ±8 硬限幅会把加速段砍掉一半，
-        //    71ms 提前量因此严重滞后，速度越快错得越多。改成快速平滑 + 加速度项。
+        // 4) 速度：临时测试用老版 0.45/0.55 一阶平滑、无加速度、不写现代外推状态。
         if (px < 0f) { miss++; return predict(o, nowMs); }
-        if (lastX >= 0f && lastT >= 0L && nowMs > lastT) {
-            float dt = (nowMs - lastT) / 1000f;
-            float v = clamp((px - lastX) / dt, -30f, 30f);
-            o.pointerVel = clamp(0.85f * v + 0.15f * lastV, -30f, 30f);
-            float acc = (v - lastV) / Math.max(dt, 0.001f);
-            o.pointerAcc = clamp(0.70f * acc + 0.30f * lastA, -200f, 200f);
+        if (legacyPointer) {
+            if (lastX >= 0f && lastT >= 0L && nowMs > lastT) {
+                float dt = (nowMs - lastT) / 1000f;
+                float v = (px - lastX) / dt;
+                o.pointerVel = 0.45f * v + 0.55f * lastV;
+            }
+            o.pointerAcc = 0f;
+            lastA = 0f; lastV = o.pointerVel; lastX = px; lastT = nowMs; miss = 0;
+            o.pointerX = px; o.pointerConf = 0.95f; o.predicted = false;
         } else {
-            // 刚从失锁恢复：接续外推速度，别让重新锁定第一帧速度归零。
-            o.pointerVel = clamp(exV, -30f, 30f);
-            o.pointerAcc = clamp(exA, -200f, 200f);
+            // 现代版：快速平滑 + 加速度项，71ms 提前量才跟得住加速段。
+            if (lastX >= 0f && lastT >= 0L && nowMs > lastT) {
+                float dt = (nowMs - lastT) / 1000f;
+                float v = clamp((px - lastX) / dt, -30f, 30f);
+                o.pointerVel = clamp(0.85f * v + 0.15f * lastV, -30f, 30f);
+                float acc = (v - lastV) / Math.max(dt, 0.001f);
+                o.pointerAcc = clamp(0.70f * acc + 0.30f * lastA, -200f, 200f);
+            } else {
+                // 刚从失锁恢复：接续外推速度，别让重新锁定第一帧速度归零。
+                o.pointerVel = clamp(exV, -30f, 30f);
+                o.pointerAcc = clamp(exA, -200f, 200f);
+            }
+            lastA = o.pointerAcc; lastV = o.pointerVel; lastX = px; lastT = nowMs; miss = 0;
+            exX = px; exV = o.pointerVel; exA = o.pointerAcc;
+            o.pointerX = px; o.pointerConf = 0.95f; o.predicted = false;
         }
-        lastA = o.pointerAcc; lastV = o.pointerVel; lastX = px; lastT = nowMs; miss = 0;
-        exX = px; exV = o.pointerVel; exA = o.pointerAcc;
-        o.pointerX = px; o.pointerConf = 0.95f; o.predicted = false;
 
         // 5) BAR_FILL：避开上方蓝灰底衬与下方地面浅青，只取 0.745h~0.95h。
         int cy0 = Math.max(Math.min(h - 1, jy1 + 4), (int) (0.745f * h));
@@ -466,11 +521,14 @@ public final class RoiEngine {
 
     /** 有橙优先点橙段；整条橙/只有黄则点整条。弹窗、被拒绝时一律不点。 */
     public static boolean shouldTap(Result r, long leadMs) {
-        if (r == null || r.reject || r.hold || !r.ok || r.pointerConf < 0.70f) return false;
+        if (r == null || r.reject || r.hold || !r.ok) return false;
+        if (r.legacyPointer ? r.pointerConf <= 0f : r.pointerConf < 0.70f) return false;
         if (r.paper == PaperSignal.PAPER_VISIBLE) return false;
         if (r.tapX1 <= r.tapX0) return false;
         float t = leadMs / 1000f;
-        float pred = r.pointerX + r.pointerVel * t + 0.5f * r.pointerAcc * t * t;
+        float pred = r.legacyPointer
+            ? r.pointerX + r.pointerVel * t
+            : r.pointerX + r.pointerVel * t + 0.5f * r.pointerAcc * t * t;
         return pred >= r.tapX0 && pred <= r.tapX1;
     }
 
@@ -718,7 +776,24 @@ public final class RoiEngine {
     }
 
     private Result predict(Result o, long nowMs) {
+        if (legacyPointer) return legacyPredict(o, nowMs);
         stepExtrapolation(o, nowMs);
+        return o;
+    }
+
+    /** 2.0 首版原样：遮住 ≤2 帧按 lastX+lastV*dt 一阶外推，conf=0.60；超过交 WAIT。 */
+    private Result legacyPredict(Result o, long nowMs) {
+        if (lastX >= 0f && miss <= 2 && lastT >= 0L) {
+            float dt = Math.max(0f, (nowMs - lastT) / 1000f);
+            o.pointerX = clamp(lastX + lastV * dt, 0f, 1f);
+            o.pointerConf = 0.60f;
+            o.pointerVel = lastV;
+            o.pointerAcc = 0f;
+            o.predicted = true;
+        } else {
+            if (lastX >= 0f) o.pointerX = lastX;   // 只是不跳回 x=0，不改变识别
+            o.pointerConf = 0f; o.pointerAcc = 0f;
+        }
         return o;
     }
 

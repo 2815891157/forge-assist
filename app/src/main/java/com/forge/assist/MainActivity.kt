@@ -20,12 +20,16 @@ import android.widget.Toast
 class MainActivity : Activity() {
     private lateinit var statusText: TextView
     private lateinit var swDebug: Switch
+    private lateinit var swLegacy: Switch
 
     private val prefName = CaptureService.PREF_NAME
     private val prefDebug = "debugMode"
+    private val prefLegacy = "legacyPointer"
 
     private val isDebugOn: Boolean
         get() = getSharedPreferences(prefName, MODE_PRIVATE).getBoolean(prefDebug, false)
+    private val isLegacyOn: Boolean
+        get() = isDebugOn && getSharedPreferences(prefName, MODE_PRIVATE).getBoolean(prefLegacy, false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -61,6 +65,17 @@ class MainActivity : Activity() {
             textSize = 12f
             setPadding(0, 6, 0, 10)
         }
+        swLegacy = Switch(this).apply {
+            text = "临时测试：老版本指针识别（仅调试模式生效）"
+            textSize = 16f
+            isChecked = isLegacyOn
+            isEnabled = isDebugOn
+        }
+        val legacyHint = TextView(this).apply {
+            text = "开启后，判定线完全使用 2.0 首版识别：金色小球列投影 → 最长连续段中心。不用金环/白锤、不预测选段、不加速度、不现代外推。判定条、弹窗守卫仍保持当前版。"
+            textSize = 12f
+            setPadding(0, 6, 0, 10)
+        }
         val btnA11y = Button(this).apply { text = "1. 开启无障碍权限" }
         val btnOverlay = Button(this).apply { text = "2. 开启悬浮窗权限" }
         val btnNotif = Button(this).apply { text = "开启通知权限（可选）" }
@@ -74,6 +89,8 @@ class MainActivity : Activity() {
         root.addView(statusText)
         root.addView(swDebug, lp())
         root.addView(dbgHint)
+        root.addView(swLegacy, lp())
+        root.addView(legacyHint)
         root.addView(btnA11y, lp())
         root.addView(btnOverlay, lp())
         root.addView(btnNotif, lp())
@@ -82,6 +99,13 @@ class MainActivity : Activity() {
 
         swDebug.setOnCheckedChangeListener { _, checked ->
             getSharedPreferences(prefName, MODE_PRIVATE).edit().putBoolean(prefDebug, checked).apply()
+            swLegacy.isEnabled = checked
+            if (!checked) { swLegacy.isChecked = false; CaptureService.legacyPointer = false }
+        }
+        swLegacy.setOnCheckedChangeListener { _, checked ->
+            getSharedPreferences(prefName, MODE_PRIVATE).edit().putBoolean(prefLegacy, checked).apply()
+            // 服务正在跑也能即时生效，无需重启。
+            CaptureService.legacyPointer = checked && isDebugOn
         }
         btnA11y.setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         btnOverlay.setOnClickListener {
@@ -110,6 +134,7 @@ class MainActivity : Activity() {
             "无障碍权限：${if (a11y) "已开启" else "未开启"}\n" +
             "悬浮窗权限：${if (ov) "已开启" else "未开启"}\n" +
             "调试模式：${if (isDebugOn) "开（录喂给引擎的画面）" else "关"}\n" +
+            "临时测试：${if (isLegacyOn) "开（老版指针识别）" else "关"}\n" +
             "截图权限：点击悬浮球播放后授权"
     }
 

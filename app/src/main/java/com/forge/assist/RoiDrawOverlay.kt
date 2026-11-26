@@ -124,7 +124,8 @@ class RoiDrawOverlay(context: Context) : View(context) {
             !r.ok  -> "框内未量到判定条 · 调整框或等待"
             else -> "GREAT ${String.format("%.3f", r.greatX0)}~${String.format("%.3f", r.greatX1)}  " +
                 "ptr ${String.format("%.3f", r.pointerX)}  conf ${String.format("%.2f", r.pointerConf)}  " +
-                "fill ${String.format("%.2f", r.barFill)}${if (r.predicted) " (预测)" else ""}"
+                "fill ${String.format("%.2f", r.barFill)}${if (r.predicted) " (预测)" else ""}" +
+                "${if (r.legacyPointer) " [老版指针]" else ""}"
         }
         hint(canvas, txt, by0, by1)
     }
