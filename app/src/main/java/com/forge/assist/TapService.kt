@@ -28,8 +28,7 @@ import android.widget.Toast
  *     就在主线程，改成同步移除。
  *  5. showDrawInternal 每次先 hide 再 add，导致每次开始都闪一帧。改成已挂载时只更新
  *     缩放，不再重建窗口。
- *  6. 绘制层 alpha 与 CaptureService 自绘的那一层统一（旧版一条路径 0.79、另一条 1.0，
- *     走不走无障碍视觉完全不同）。
+ *  6. 两条绘制路径的窗口 alpha 都保持 1、纯色硬边，不把调试线混成非纯色。
  *  7. 绘制层用 excludeFromCapture 排除抓帧；不能加 FLAG_SECURE（会让整屏无法录屏）。
  *     兜底是 CaptureService.scrubDebugColors：把混进裁图的纯色调试线填平。
  */
@@ -42,12 +41,8 @@ class TapService : AccessibilityService() {
         @Volatile
         var tapStrokeMs: Long = 45L
 
-        /** 绘制层透明度，和 CaptureService 保持一致 */
-
         @Volatile
         var instance: TapService? = null
-
-        /** 绘制层 View 实测宽高。cropRoi 必须用它换算，否则与绿框错位。 */
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())

@@ -43,7 +43,7 @@ class DebugRecorder(
     companion object {
         private const val TAG = "DebugRecorder"
         private const val MIME = "video/avc"
-        private const val FPS = 60
+        private const val FPS_DEFAULT = 30
         private const val IFRAME = 1
     }
 
@@ -61,6 +61,8 @@ class DebugRecorder(
     private var encH = 0
     private var colorFormat = 0
     private var firstPtsUs = -1L
+    private var lastEnqPts = -1L
+    private var estFps = FPS_DEFAULT
     private var pfd: ParcelFileDescriptor? = null
     private var pendingUri: Uri? = null
     private var outFile: File? = null
@@ -73,6 +75,8 @@ class DebugRecorder(
         frames = 0
         pending.set(0)
         firstPtsUs = -1L
+        lastEnqPts = -1L
+        estFps = FPS_DEFAULT
         val t = HandlerThread("DebugRecorder").also { it.start() }
         thread = t
         handler = Handler(t.looper)
@@ -88,6 +92,16 @@ class DebugRecorder(
         if (!active || w < 2 || h < 2) return
         val hd = handler ?: return
         if (pending.get() >= 3) return
+        // 声明帧率必须贴近真实帧间隔：写死 60 而真机 30fps 时，调试视频会被
+        // 播放器按 2 倍速解释，拿它判断「判定线追不追得上」会被误导。
+        if (lastEnqPts >= 0L) {
+            val d = ptsUs - lastEnqPts
+            if (d in 4_000L..200_000L) {
+                val f = Math.round(1_000_000.0 / d).toInt().coerceIn(15, 120)
+                estFps = (estFps * 3 + f) / 4
+            }
+        }
+        lastEnqPts = ptsUs
         pending.incrementAndGet()
         hd.post {
             try {
@@ -181,7 +195,7 @@ class DebugRecorder(
         val format = MediaFormat.createVideoFormat(MIME, ew, eh).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFormat)
             setInteger(MediaFormat.KEY_BIT_RATE, max(2_000_000, ew * eh * 4))
-            setInteger(MediaFormat.KEY_FRAME_RATE, FPS)
+            setInteger(MediaFormat.KEY_FRAME_RATE, estFps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, IFRAME)
         }
         try {

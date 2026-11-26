@@ -60,16 +60,23 @@ class CaptureService : Service() {
         @Volatile var physW = 0
         @Volatile var physH = 0
 
-        /** Exclude our overlay from MediaProjection capture WITHOUT FLAG_SECURE
-         *  (FLAG_SECURE makes the whole screen unrecordable -> system recorder
-         *  shows "涉及隐私，暂不支持录屏"). setExcludeFromCapture is API 30+. */
+        /** 每个叠加窗口都必须在 addView 之前单独排除捕获：MediaProjection 拿到的是
+         *  SurfaceFlinger 合成后的帧，没有图层元数据，事后按颜色擦除只是补救、不是隔离。
+         *  FLAG_SECURE 会让整屏变黑，不能用。反射失败不再静默吞掉：状态行和日志都能看到，
+         *  避免「以为排除了、其实控制栏还在喂给引擎」。 */
+        @Volatile var excludeOk = false
+        @Volatile var excludeFail = 0
         fun excludeFromCapture(lp: WindowManager.LayoutParams) {
             if (!EXCLUDE_FROM_CAPTURE) return
-            if (Build.VERSION.SDK_INT >= 30) {
-                try {
-                    val m = WindowManager.LayoutParams::class.java.getMethod("setExcludeFromCapture", Boolean::class.javaPrimitiveType)
-                    m.invoke(lp, true)
-                } catch (_: Throwable) {}
+            if (Build.VERSION.SDK_INT < 30) return
+            try {
+                val m = WindowManager.LayoutParams::class.java.getMethod(
+                    "setExcludeFromCapture", Boolean::class.javaPrimitiveType)
+                m.invoke(lp, true)
+                excludeOk = true
+            } catch (t: Throwable) {
+                excludeFail++
+                Log.w(TAG, "excludeFromCapture failed", t)
             }
         }
     }
@@ -89,7 +96,6 @@ class CaptureService : Service() {
     @Volatile var running = false
         private set
     private val inFlight = AtomicBoolean(false)
-    private val source = ArraySource()
     private var rgbaBuf: IntArray? = null
     private var frameW = 0
     private var frameH = 0
@@ -265,12 +271,17 @@ class CaptureService : Service() {
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT
             )
             lp.gravity = Gravity.TOP or Gravity.START
             lp.x = dp(12)
             lp.y = dp(100)
+            // 控制栏此前是唯一没排除捕获的常驻悬浮窗：白字/深灰底/圆形按钮混进 ROI
+            // 顶部后被 isHammer 当成「白锤」亮源，和真小球抢列投影，表现就是判定线
+            // 在左右两端来回闪、只有走到中间才偶尔跟上。
+            excludeFromCapture(lp)
             w.addView(p, lp)
             panel = p; panelParams = lp
             updatePanel()
@@ -285,6 +296,29 @@ class CaptureService : Service() {
         val v = panel ?: return
         panel = null; panelParams = null
         try { wm?.removeViewImmediate(v) } catch (_: Throwable) {}
+    }
+
+    /** 第二道保险：部分 ROM 会忽略 setExcludeFromCapture。与其事后按颜色擦，
+     *  不如让常驻控制栏根本不落在用户框选的 ROI 里。只在相交时才挪，
+     *  用户自己拖到安全位置时完全无感。 */
+    private fun parkPanelOutsideRoi() {
+        val v = panel ?: return
+        val lp = panelParams ?: return
+        val pw = physW.takeIf { it > 0 } ?: return
+        val ph = physH.takeIf { it > 0 } ?: return
+        val vw = (v.width.takeIf { it > 0 } ?: dp(200)).toFloat()
+        val vh = (v.height.takeIf { it > 0 } ?: dp(56)).toFloat()
+        val rx0 = roi[0] * pw; val ry0 = roi[1] * ph
+        val rx1 = roi[2] * pw; val ry1 = roi[3] * ph
+        val cx = lp.x.toFloat(); val cy = lp.y.toFloat()
+        val hit = cx < rx1 && cx + vw > rx0 && cy < ry1 && cy + vh > ry0
+        if (!hit) return
+        val rightX = (pw - vw - dp(8)).coerceAtLeast(0f).toInt()
+        val bottomY = (ph - vh - dp(8)).coerceAtLeast(0f).toInt()
+        val topRightHit = rx1 > rightX && ry0 < vh + dp(8)
+        lp.x = rightX
+        lp.y = if (topRightHit) bottomY else 0
+        try { wm?.updateViewLayout(v, lp) } catch (t: Throwable) { Log.w(TAG, "parkPanelOutsideRoi failed", t) }
     }
 
     /** 编辑层是全屏窗口，会盖住控制栏；把控制栏重新加一遍即可回到最上层。 */
@@ -341,6 +375,8 @@ class CaptureService : Service() {
         }
         updatePanel()
         setStatus(if (debugMode) "启动中…（调试录制）" else "启动中…")
+        // 引擎吃到的帧里不能有任何我们自己画的东西；排除捕获被 ROM 忽略时靠位置避让兜底。
+        parkPanelOutsideRoi()
         captureHandler.post { doStartCapture(p) }
     }
 
@@ -536,23 +572,31 @@ class CaptureService : Service() {
             val r = (v ushr 16) and 255; val g = (v ushr 8) and 255; val b = v and 255
             return isDebugColor(r, g, b)
         }
-        // 先扫一遍：没有绘制线就整帧跳过，别每帧白跑 4 遍全裁图拖慢取帧线程。
+        // 逐像素短路（步长 3 会漏掉 2dp 细线），没有绘制线就整帧跳过。
         var any = false
-        var i = 0
-        while (i < d.size) { if (bad(d[i])) { any = true; break }; i += 3 }
+        for (v in d) { if (bad(v)) { any = true; break } }
         if (!any) return
-        for (x in 0 until w) {
-            var last = 0xFF000000.toInt()
-            for (y in 0 until h) { val i = y * w + x; if (bad(d[i])) d[i] = last else last = d[i] }
-            last = 0xFF000000.toInt()
-            for (y in h - 1 downTo 0) { val i = y * w + x; if (bad(d[i])) d[i] = last else last = d[i] }
-        }
+
+        // 水平优先：判定线/色块边都是贯穿全高的竖线，垂直填充会因为上下都没有
+        // 干净像素而把整列填成黑，反而制造一条假暗带。先按行用左右邻像素填平。
+        // 每行/列的填充初值取该行/列第一个干净像素，不再用黑色兜底。
         for (y in 0 until h) {
             val base = y * w
-            var last = 0xFF000000.toInt()
+            var seed = 0xFF000000.toInt()
+            for (x in 0 until w) if (!bad(d[base + x])) { seed = d[base + x]; break }
+            var last = seed
             for (x in 0 until w) { val i = base + x; if (bad(d[i])) d[i] = last else last = d[i] }
-            last = 0xFF000000.toInt()
+            last = seed
             for (x in w - 1 downTo 0) { val i = base + x; if (bad(d[i])) d[i] = last else last = d[i] }
+        }
+        // 再补垂直：横贯的轮廓上下边、胶囊描边等残留。
+        for (x in 0 until w) {
+            var seed = 0xFF000000.toInt()
+            for (y in 0 until h) if (!bad(d[y * w + x])) { seed = d[y * w + x]; break }
+            var last = seed
+            for (y in 0 until h) { val i = y * w + x; if (bad(d[i])) d[i] = last else last = d[i] }
+            last = seed
+            for (y in h - 1 downTo 0) { val i = y * w + x; if (bad(d[i])) d[i] = last else last = d[i] }
         }
     }
 
@@ -561,6 +605,13 @@ class CaptureService : Service() {
     private val drawRunnable = Runnable {
         val r = latestResult ?: return@Runnable
         if (running) { showResult(r); maybeUpdateFrameStatus(r) }
+    }
+
+    /** 运行中切「测试」：清掉模板上升沿状态，保证切过去后第一次匹配就能点。 */
+    fun onTemplateSwitch(on: Boolean) {
+        templateTest = on
+        templateEngine.reset()
+        mainHandler.post { refreshDraw() }
     }
 
     /** 开关切换时让绘制层重画一次（测试模式的说明文字/主模式的色块要跟着换）。 */
@@ -636,8 +687,13 @@ class CaptureService : Service() {
             else -> "识别中 · 填充 ${String.format("%.2f", r.barFill)}"
         }
         val cr = lastCropRect
-        val tag = if (templateTest)
-            " [模板测试 相似 " + String.format("%.2f", templateEngine.lastBest) + "]" else ""
+        val excl = when {
+            excludeFail > 0 -> " [排除捕获失败×$excludeFail→已避让]"
+            excludeOk -> " [已排除捕获]"
+            else -> " [未排除捕获→已避让]"
+        }
+        val tag = (if (templateTest)
+            " [模板测试 相似 " + String.format("%.2f", templateEngine.lastBest) + "]" else "") + excl
         val msg = if (debugMode && cr != null)
             "$base$tag  屏${physW}x${physH} 裁[${cr[0]},${cr[1]}~${cr[2]},${cr[3]}]/${cr[4]}x${cr[5]}"
         else base + tag
@@ -757,18 +813,6 @@ class CaptureService : Service() {
         } catch (t: Throwable) { Log.w(TAG, "extractRgba failed", t); null }
     }
 
-    private class ArraySource : ForgeDetector.PixelSource {
-        var w = 0; var h = 0; var pixels: IntArray = IntArray(0)
-        override fun width(): Int = w
-        override fun height(): Int = h
-        override fun rgb(x: Int, y: Int): Int {
-            if (w <= 0 || h <= 0) return 0
-            val cx = if (x < 0) 0 else if (x >= w) w - 1 else x
-            val cy = if (y < 0) 0 else if (y >= h) h - 1 else y
-            return pixels[w * cy + cx] and 0xFFFFFF
-        }
-    }
-
     // ================= 框位编辑 + 绘制层 =================
 
     /** 「框」按钮：切换「用户拖框模式」与「识别运行模式」。不碰 running/悬浮球暂停。 */
@@ -825,7 +869,8 @@ class CaptureService : Service() {
         try { wm?.removeViewImmediate(v) } catch (_: Throwable) {}
     }
 
-    /** 「框开/框关」：只切绘制层，引擎/点击/取帧照常跑。关掉后裁图里不再有任何我们画的东西。 */
+    /** 「框开/框关」：只切绘制层，引擎/点击/取帧照常跑。
+     *  按钮文字与状态提示严格同义：框开↔绘制已开启，框关↔绘制已关闭。 */
     private fun toggleDrawVisible() {
         drawVisible = !drawVisible
         if (drawVisible) applyDrawVisibility() else removeDrawOverlayNow()
@@ -943,8 +988,10 @@ class CaptureService : Service() {
         if (pw > 0 && ph > 0 && ((landscape && pw < ph) || (!landscape && pw > ph))) {
             val t = pw; pw = ph; ph = t
         }
-        if (pw > 0) screenW = pw
-        if (ph > 0) screenH = ph
+        // doStartCapture 把宽高偶数化后建 ImageReader；框选/绘制/点击的基准必须
+        // 用同一份偶数化值，否则裁图与绿框之间永远差 0~1px。
+        if (pw > 0) screenW = pw - (pw % 2)
+        if (ph > 0) screenH = ph - (ph % 2)
         physW = screenW
         physH = screenH
         if (m.densityDpi > 0) densityDpi = m.densityDpi

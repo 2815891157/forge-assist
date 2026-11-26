@@ -11,7 +11,10 @@ import android.view.View
 
 /**
  * 结果绘制层：所有坐标都是「框内归一化」，这里换算到屏幕像素。
- * 颜色用 RoiEngine.isOverlay 会扣掉的纯色调试线色，避免自回声。
+ * 所有 Paint 一律不开 ANTI_ALIAS —— 抗锯齿会把纯色线边缘混成半透明色，
+ * 一旦被 MediaProjection 抓回裁图，isOverlay / scrubDebugColors 都扣不掉，
+ * 上一帧自己画的线就变成引擎的第二个"判定线"，在左右两端来回闪。
+ * 只用纯色、硬边、窗口 alpha=1，擦除才能 100% 生效。
  */
 class RoiDrawOverlay(context: Context) : View(context) {
 
@@ -19,39 +22,30 @@ class RoiDrawOverlay(context: Context) : View(context) {
     var roi: FloatArray = floatArrayOf(0.30f, 0.32f, 0.70f, 0.62f)
 
     private val dp = resources.displayMetrics.density
-    private val roiPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val roiPaint = Paint().apply {
         style = Paint.Style.STROKE
         color = Color.GREEN
         strokeWidth = 2f * dp
     }
-    // 分段只画边界、不再做半透明填充：填充色与画面混合后不是纯色，
-    // 引擎的 isOverlay 扣不掉，会被当成暖色算进行带投影（实机表现为胶囊上偏）。
-    private val greatPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 2f * dp
-        color = 0xFFFF00FF.toInt()
-    }
-    private val okPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 2f * dp
-        color = 0xFFFFFF00.toInt()
-    }
-    // 整条判定条组件轮廓：用户框选的就是整条胶囊，右端圆角必须画出来。
-    private val barOutline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    // 整条判定条组件轮廓：用户框选的就是整条胶囊，右端按条高自适应圆角。
+    // 分段色块（品红/黄矩形框）整组删除：它用引擎放宽过的 GREAT 可视化区间画，
+    // 会往右溢出套在右边黄段上，且多两条竖线混进裁图，是"紫线+黄线"的来源。
+    // GREAT 数值仍保留在 HUD 文字里，不再画框。
+    private val barOutline = Paint().apply {
         style = Paint.Style.STROKE
         color = 0xFF00FF00.toInt()
         strokeWidth = 2f * dp
     }
-    private val ptrPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val ptrPaint = Paint().apply {
         style = Paint.Style.STROKE
         color = Color.CYAN
         strokeWidth = 3f * dp
     }
-    private val hintBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val hintBg = Paint().apply {
         style = Paint.Style.FILL
-        color = 0xFF000000.toInt()   // 不透明：半透明混合色扣不掉，会污染裁图
+        color = 0xFF000000.toInt()   // 不透明，纯色，好擦
     }
-    private val hintText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val hintText = Paint().apply {
         style = Paint.Style.FILL
         color = 0xFFFF00FF.toInt()
         textSize = 13f * dp
@@ -85,8 +79,7 @@ class RoiDrawOverlay(context: Context) : View(context) {
             return
         }
 
-        // 判定条色块只在 ok 且未挂起时画；判定线单独画在最后并置顶，
-        // 不被 hold / !ok 的提前 return 吞掉（高速失锁时蓝线会"愣在原地"）。
+        // 判定线单独画在最后并置顶，不被 hold / !ok 吞掉。
         val showBar = !r.hold && r.ok
         val y0 = sy(r.judgeY0)
         val y1 = sy(r.judgeY1)
@@ -97,30 +90,11 @@ class RoiDrawOverlay(context: Context) : View(context) {
         val barRect = RectF(bx0, y0, bx1, y1)
         val barPath = Path().apply { addRoundRect(barRect, radius, radius, Path.Direction.CW) }
 
-        // clip 只在 showBar 分支内做，且必须 save/restore 配对：
-        // 旧版 clipPath 无条件执行、save 却有条件，hold/!ok 时裁剪区残留，
-        // 判定线只画在胶囊矩形里，看起来就是"被色块挡住、卡住"。
-        if (showBar) {
-            canvas.save()
-            canvas.clipPath(barPath)
-            // 引擎的 zoneX0/1[1] 是 outerRun 放宽过的 GREAT 可视化区间（vga/vgb），
-            // 比真实橙段 ga/gb 宽，画出来就会往右盖到右边黄段上 —— 用户看到的
-            // 「左边紫线、右边黄线、刚好套在右边黄色块」就是它。
-            // NORMAL 模式改用真实点击区间 tapX0/tapX1（= ga/gb），三段边界统一。
-            val normal = r.zoneType.size == 3 && r.zoneType[0] == 1f && r.zoneType[1] == 0f
-            val b1 = if (normal) sx(r.tapX0) else sx(r.zoneX0[1])
-            val b2 = if (normal) sx(r.tapX1) else sx(r.zoneX1[1])
-            for (i in r.zoneType.indices) {
-                val x0 = when { i == 0 -> bx0; i == 1 -> b1; else -> b2 }
-                val x1 = when { i == r.zoneType.size - 1 -> bx1; i == 0 -> b1; else -> b2 }
-                val p = if (r.zoneType[i] == 0f) greatPaint else okPaint
-                canvas.drawRect(x0, y0, x1, y1, p)
-            }
-            canvas.restore()
-            canvas.drawPath(barPath, barOutline)
-        }
+        // 只画整条胶囊轮廓。不再画三段色块、不再 clip/save/restore ——
+        // 画的东西越少，混进裁图的可能越小，也不会再有"紫线套右边黄块"。
+        if (showBar) canvas.drawPath(barPath, barOutline)
 
-        // 判定线双层描边：只画本帧真实观测位置，不做任何位置推算。
+        // 判定线只画本帧真实观测位置，纯青硬边线，不做任何位置推算。
         // 引擎无观测时 pointerConf=0 / pointerX=-1，此时不画线、也不用旧位置兜底。
         if (r.pointerConf > 0f && r.pointerX >= 0f) {
             val x = sx(Math.max(0f, Math.min(1f, r.pointerX)))

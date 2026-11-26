@@ -139,7 +139,7 @@ class BoxEditorView(
         val lines = listOf(
             "拖框：盖住判定条+小球+底部青条；拖四角缩放",
             "拖十字：放到左右任意一个锤按钮中心（点击打在十字中心）",
-            "调好后点顶部「完成框选」或悬浮窗「框关」",
+            "调好后点顶部「完成框选」或再点悬浮窗「标」",
         )
         var y = finishTop + finishH + 22f * density
         for (s in lines) {
@@ -154,8 +154,12 @@ class BoxEditorView(
         val w = baseW()
         val h = baseH()
         if (w < 1f || h < 1f) return false
-        val x = event.x
-        val y = event.y
+        // 绘制用 physW/physH，触摸事件是 View 局部坐标；两者不等时按比例换算，
+        // 否则「框选时看着对齐、实际裁图偏左」就是这么来的。
+        val kx = if (width > 0) w / width else 1f
+        val ky = if (height > 0) h / height else 1f
+        val x = event.x * kx
+        val y = event.y * ky
         val nx = clamp01(x / w)
         val ny = clamp01(y / h)
 

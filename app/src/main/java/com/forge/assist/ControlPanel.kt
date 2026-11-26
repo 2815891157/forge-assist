@@ -78,7 +78,8 @@ class ControlPanel(
         calBtn = circleButton("标", 34) { onBoxToggle() }.apply { textSize = 12f }
         calBtn.setOnLongClickListener { onCalibrate(); true }
         // 「框开/框关」只控制绘制层显隐，不再打开编辑界面。
-        boxBtn = circleButton("框关", 40) { onDrawToggle() }.apply { textSize = 11f }
+        // 初始文字 = 当前状态（drawVisible 默认 true → 显示中 → 「框开」）。
+        boxBtn = circleButton("框开", 40) { onDrawToggle() }.apply { textSize = 11f }
         close = circleButton("✕", 34) { onClose() }
         status = TextView(context).apply {
             text = "未开始"
@@ -106,10 +107,11 @@ class ControlPanel(
         status.setTextColor(if (error) Color.parseColor("#FF8A80") else Color.WHITE)
     }
 
-    /** visible=true → 当前显示中，按钮写「框关」；隐藏时写「框开」。 */
+    /** 按钮文字 = 当前状态，不是下一步动作。
+     *  显示中 → 「框开」（白）；已关闭 → 「框关」（灰）。不再用绿色，避免"绿字=开"的歧义。 */
     fun setDrawEnabled(visible: Boolean) {
-        boxBtn.text = if (visible) "框关" else "框开"
-        boxBtn.setTextColor(if (visible) Color.WHITE else Color.parseColor("#80CBC4"))
+        boxBtn.text = if (visible) "框开" else "框关"
+        boxBtn.setTextColor(if (visible) Color.WHITE else Color.parseColor("#9E9E9E"))
     }
 
     private fun circleButton(label: String, sizeDp: Int, action: () -> Unit): TextView =

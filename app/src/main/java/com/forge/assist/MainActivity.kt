@@ -100,7 +100,8 @@ class MainActivity : Activity() {
         swTest.setOnCheckedChangeListener { _, checked ->
             getSharedPreferences(prefName, MODE_PRIVATE).edit().putBoolean(prefTest, checked).apply()
             CaptureService.templateTest = checked
-            CaptureService.instance?.refreshDraw()
+            // 运行中切换要清上升沿状态，否则一直匹配的画面切过去不会点第一次。
+            CaptureService.instance?.onTemplateSwitch(checked)
         }
         btnA11y.setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         btnOverlay.setOnClickListener {
@@ -112,22 +113,34 @@ class MainActivity : Activity() {
             )
         }
         btnStart.setOnClickListener { startAssist() }
+        // 不等 onResume 的复查：打开软件这一刻就发起申请。
+        requestNotificationIfNeeded()
     }
 
-    /** 通知权限在 Activity 真正 resumed 之后 post 申请。
-     *  onCreate/onStart 阶段部分 ROM 会静默吞掉 requestPermissions；
-     *  每次 onResume 都复查，只要没授予就再发，被吞了也能自愈；授予后不再弹。 */
+    private var notifInFlight = false
+
+    /** 打开软件的第一时间就申请通知权限；onResume 每次复查，被 ROM 吞掉能自愈。
+     *  同一时刻只允许一个请求在飞，避免 onCreate 与 onResume 连弹两次；
+     *  结果回来后放行，下次回界面仍可重试。 */
+    private fun requestNotificationIfNeeded() {
+        if (Build.VERSION.SDK_INT < 33) return
+        if (granted(android.Manifest.permission.POST_NOTIFICATIONS)) return
+        if (notifInFlight) return
+        notifInFlight = true
+        Handler(Looper.getMainLooper()).post {
+            if (!isFinishing && !isDestroyed &&
+                !granted(android.Manifest.permission.POST_NOTIFICATIONS)) {
+                requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 3002)
+            } else {
+                notifInFlight = false
+            }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         refreshStatus()
-        if (Build.VERSION.SDK_INT >= 33 && !granted(android.Manifest.permission.POST_NOTIFICATIONS)) {
-            Handler(Looper.getMainLooper()).post {
-                if (!isFinishing && !isDestroyed &&
-                    !granted(android.Manifest.permission.POST_NOTIFICATIONS)) {
-                    requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 3002)
-                }
-            }
-        }
+        requestNotificationIfNeeded()
     }
 
     private fun refreshStatus() {
@@ -205,8 +218,16 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         when (requestCode) {
-            3001 -> startServiceAndExit()
+            3001 -> {
+                val denied = grantResults.isEmpty() ||
+                    grantResults.any { it != PackageManager.PERMISSION_GRANTED }
+                if (denied) {
+                    Toast.makeText(this, "媒体权限未授予：调试录像可能无法保存", Toast.LENGTH_LONG).show()
+                }
+                startServiceAndExit()
+            }
             3002 -> {
+                notifInFlight = false
                 if (Build.VERSION.SDK_INT >= 33 && !granted(android.Manifest.permission.POST_NOTIFICATIONS)) {
                     Toast.makeText(this, "通知权限未开启：可在系统设置里手动打开", Toast.LENGTH_LONG).show()
                 }
