@@ -7,7 +7,6 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
-import android.os.SystemClock
 import android.view.View
 
 /**
@@ -104,17 +103,12 @@ class RoiDrawOverlay(context: Context) : View(context) {
         }
         if (showBar) { canvas.restore(); canvas.drawPath(barPath, barOutline) }
 
-        // 判定线双层描边：深色粗底 + 青色细线，叠在任何色块上都清晰。
-        // 采样 → 主线程 post → invalidate → VSync 有 20~40ms 延迟；高速时按
-        // 速度/加速度补到"真正显示的时刻"，否则画出的线永远落后一截。
-        if (r.pointerConf > 0f) {
-            val lag = if (r.sampleMs > 0L)
-                Math.min(0.050f, (SystemClock.elapsedRealtime() - r.sampleMs) / 1000f) else 0f
-            val shown = r.pointerX + r.pointerVel * lag + 0.5f * r.pointerAcc * lag * lag
-            val x = sx(Math.max(0f, Math.min(1f, shown)))
-            // conf<0.9 是失锁外推：线变淡但继续移动，不再冻结或凭空消失。
-            ptrPaint.alpha = if (r.pointerConf >= 0.90f) 255 else 170
-            ptrHalo.alpha = if (r.pointerConf >= 0.90f) 224 else 140
+        // 判定线双层描边：只画本帧真实观测位置，不做任何位置推算。
+        // 引擎无观测时 pointerConf=0 / pointerX=-1，此时不画线、也不用旧位置兜底。
+        if (r.pointerConf > 0f && r.pointerX >= 0f) {
+            val x = sx(Math.max(0f, Math.min(1f, r.pointerX)))
+            ptrPaint.alpha = 255
+            ptrHalo.alpha = 224
             canvas.drawLine(x, by0, x, by1, ptrHalo)
             canvas.drawLine(x, by0, x, by1, ptrPaint)
         }
@@ -124,7 +118,7 @@ class RoiDrawOverlay(context: Context) : View(context) {
             !r.ok  -> "框内未量到判定条 · 调整框或等待"
             else -> "GREAT ${String.format("%.3f", r.greatX0)}~${String.format("%.3f", r.greatX1)}  " +
                 "ptr ${String.format("%.3f", r.pointerX)}  conf ${String.format("%.2f", r.pointerConf)}  " +
-                "fill ${String.format("%.2f", r.barFill)}${if (r.predicted) " (预测)" else ""}"
+                "fill ${String.format("%.2f", r.barFill)}"
         }
         hint(canvas, txt, by0, by1)
     }

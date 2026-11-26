@@ -47,7 +47,6 @@ class CaptureService : Service() {
         const val CHANNEL_ID = "forge_assist"
         const val NOTI_ID = 1001
         const val OVERLAY_ALPHA = 0.79f
-        const val LEAD_MS = 71L
         const val PREF_NAME = "forge_roi"
 
         @Volatile var instance: CaptureService? = null
@@ -560,7 +559,7 @@ class CaptureService : Service() {
                 if (running) { showResult(r); maybeUpdateFrameStatus(r) }
             }
             // 引擎只建议「点不点」，落点永远在用户放的十字中心
-            if (running && RoiEngine.shouldTap(r, LEAD_MS)) requestTapAtCross()
+            if (running && RoiEngine.shouldTap(r, 0L)) requestTapAtCross()
         } catch (t: Throwable) {
             Log.w(TAG, "processImage failed", t)
         } finally {
