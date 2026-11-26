@@ -518,21 +518,25 @@ class CaptureService : Service() {
 
     private class Crop(val data: IntArray, val w: Int, val h: Int)
 
+    @Volatile private var lastCropRect: IntArray? = null
+    @Volatile private var latestResult: RoiEngine.Result? = null
+    private val drawRunnable = Runnable {
+        val r = latestResult ?: return@Runnable
+        if (running) { showResult(r); maybeUpdateFrameStatus(r) }
+    }
+
     /** 只把用户框内的像素交给引擎，其余画面一律不看。
-     *  roi → View 像素(roi*drawW) → ImageReader 像素(*w/screenW)，
-     *  与 RoiDrawOverlay.sx() 的 (roi*width) 严格同源。 */
+     *  roi 是相对整个物理屏幕归一化的；VirtualDisplay 的 buffer 就是整屏等比缩小版，
+     *  所以直接乘 buffer 宽高即可。绝不再经过任何 View 实测宽做二次换算——
+     *  框选层与绘制层曾因 FLAG_LAYOUT_NO_LIMITS 不同而有不同宽度，
+     *  那个差值会让裁图整体偏移，调试视频、色块、判定线会一起错位。 */
     private fun cropRoi(px: IntArray, w: Int, h: Int): Crop? {
-        val vw = TapService.drawW.takeIf { it > 0 }
-            ?: drawW.takeIf { it > 0 } ?: screenW
-        val vh = TapService.drawH.takeIf { it > 0 }
-            ?: drawH.takeIf { it > 0 } ?: screenH
-        if (screenW <= 0 || screenH <= 0) return null
-        val kx = vw.toFloat() * w / screenW
-        val ky = vh.toFloat() * h / screenH
-        val x0 = (roi[0] * kx).toInt().coerceIn(0, w - 2)
-        val y0 = (roi[1] * ky).toInt().coerceIn(0, h - 2)
-        val x1 = (roi[2] * kx).toInt().coerceIn(x0 + 2, w)
-        val y1 = (roi[3] * ky).toInt().coerceIn(y0 + 2, h)
+        if (w < 8 || h < 8) return null
+        val x0 = (roi[0] * w).toInt().coerceIn(0, w - 2)
+        val y0 = (roi[1] * h).toInt().coerceIn(0, h - 2)
+        val x1 = (roi[2] * w).toInt().coerceIn(x0 + 2, w)
+        val y1 = (roi[3] * h).toInt().coerceIn(y0 + 2, h)
+        lastCropRect = intArrayOf(x0, y0, x1, y1, w, h)
         val bw = x1 - x0; val bh = y1 - y0
         val data = IntArray(bw * bh)
         for (y in 0 until bh) System.arraycopy(px, (y0 + y) * w + x0, data, y * bw, bw)
@@ -555,9 +559,12 @@ class CaptureService : Service() {
             if (debugMode && c.data.isNotEmpty()) {
                 debugRec?.enqueue(c.data, c.w, c.h, (now - runStartMs) * 1000L)
             }
-            mainHandler.post {
-                if (running) { showResult(r); maybeUpdateFrameStatus(r) }
-            }
+            // 只画最新一帧：普通 post 会在主线程忙时堆积多个旧 Runnable，
+            // 画出的判定线永远是几十毫秒前的旧帧，高速时看起来就是"一直在后面追"。
+            // 这里不做任何位置推算，只保证队列里最多一个、且它读的是最新结果。
+            latestResult = r
+            mainHandler.removeCallbacks(drawRunnable)
+            mainHandler.post(drawRunnable)
             // 引擎只建议「点不点」，落点永远在用户放的十字中心
             if (running && RoiEngine.shouldTap(r, 0L)) requestTapAtCross()
         } catch (t: Throwable) {
@@ -571,11 +578,15 @@ class CaptureService : Service() {
         val now = SystemClock.elapsedRealtime()
         if (now - lastFrameStatusAt < 800L) return
         lastFrameStatusAt = now
-        val msg = when {
+        val base = when {
             r.hold -> "用户选卡中 · 引擎待机"
             !r.ok -> "识别中 · 未量到判定条"
             else -> "识别中 · 填充 ${String.format("%.2f", r.barFill)}"
         }
+        val cr = lastCropRect
+        val msg = if (debugMode && cr != null)
+            "$base  ROIpx[${cr[0]},${cr[1]}~${cr[2]},${cr[3]}] / ${cr[4]}x${cr[5]}"
+        else base
         if (msg != lastFrameStatus) { lastFrameStatus = msg; statusText = msg; panel?.setStatus(msg) }
     }
 
@@ -732,7 +743,8 @@ class CaptureService : Service() {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT
             )
             lp.gravity = Gravity.TOP or Gravity.START
@@ -779,7 +791,8 @@ class CaptureService : Service() {
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT
             )
             lp.gravity = Gravity.TOP or Gravity.START
@@ -840,7 +853,14 @@ class CaptureService : Service() {
         try { windowManager.defaultDisplay.getRealMetrics(m) } catch (_: Throwable) { windowManager.defaultDisplay.getMetrics(m) }
         var pw = m.widthPixels
         var ph = m.heightPixels
-        if (pw > 0 && ph > 0 && pw < ph) { val t = pw; pw = ph; ph = t }
+        // 只在"当前是横屏但 metrics 报了竖屏尺寸"时才互换，反之亦然。
+        // 旧版无条件 pw<ph 就交换，竖屏设备上会把 VirtualDisplay 建成横屏，
+        // 整帧被压扁，框选与裁图彻底对不上。
+        val rot = try { windowManager.defaultDisplay.rotation } catch (_: Throwable) { 0 }
+        val landscape = rot == android.view.Surface.ROTATION_90 || rot == android.view.Surface.ROTATION_270
+        if (pw > 0 && ph > 0 && ((landscape && pw < ph) || (!landscape && pw > ph))) {
+            val t = pw; pw = ph; ph = t
+        }
         if (pw > 0) screenW = pw
         if (ph > 0) screenH = ph
         if (m.densityDpi > 0) densityDpi = m.densityDpi
