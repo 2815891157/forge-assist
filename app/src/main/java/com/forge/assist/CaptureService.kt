@@ -55,8 +55,6 @@ class CaptureService : Service() {
         @Volatile var pendingRc: Int = -1
         @Volatile var pendingData: Intent? = null
         @Volatile var drawEnabled = false
-        /** 临时测试：运行中可即时切换，processImage 每帧同步给引擎。 */
-        @Volatile var legacyPointer = false
         @Volatile var EXCLUDE_FROM_CAPTURE = true
 
         /** Exclude our overlay from MediaProjection capture WITHOUT FLAG_SECURE
@@ -334,8 +332,6 @@ class CaptureService : Service() {
         running = true
         runStartMs = SystemClock.elapsedRealtime()
         debugMode = getSharedPreferences(PREF_NAME, MODE_PRIVATE).getBoolean("debugMode", false)
-        legacyPointer = debugMode && getSharedPreferences(PREF_NAME, MODE_PRIVATE).getBoolean("legacyPointer", false)
-        if (legacyPointer) toast("临时测试：判定线使用老版本识别")
         if (debugMode) {
             stopRecorder()
             debugRec = DebugRecorder(this) { msg -> mainHandler.post { toast(msg) } }.also { it.start() }
@@ -555,7 +551,6 @@ class CaptureService : Service() {
             if (boxEditing) return
             val c = cropRoi(px, w, h) ?: return
             val now = SystemClock.elapsedRealtime()
-            engine.setLegacyPointer(legacyPointer)
             val r = engine.feed(c.data, c.w, c.h, now)
             // 调试录制：喂给引擎的就是这一份 c.data（同一对象、同尺寸），原样入队
             if (debugMode && c.data.isNotEmpty()) {
