@@ -30,8 +30,8 @@ import android.widget.Toast
  *     缩放，不再重建窗口。
  *  6. 绘制层 alpha 与 CaptureService 自绘的那一层统一（旧版一条路径 0.79、另一条 1.0，
  *     走不走无障碍视觉完全不同）。
- *  7. 绘制层加 FLAG_SECURE，避免我们画的框被 MediaProjection 抓回去喂给识别引擎
- *     （自回声：自己的框被当成目标）。
+ *  7. 绘制层用 excludeFromCapture 排除抓帧；不能加 FLAG_SECURE（会让整屏无法录屏）。
+ *     兜底是 CaptureService.scrubDebugColors：把混进裁图的纯色调试线填平。
  */
 class TapService : AccessibilityService() {
 

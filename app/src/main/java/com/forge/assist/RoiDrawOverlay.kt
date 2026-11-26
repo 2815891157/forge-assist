@@ -24,19 +24,22 @@ class RoiDrawOverlay(context: Context) : View(context) {
         color = Color.GREEN
         strokeWidth = 2f * dp
     }
-    // 半透明填充压到很低：叠在真实判定条上不遮挡画面，也不污染回帧。
+    // 分段只画边界、不再做半透明填充：填充色与画面混合后不是纯色，
+    // 引擎的 isOverlay 扣不掉，会被当成暖色算进行带投影（实机表现为胶囊上偏）。
     private val greatPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = 0x3300FF66
+        style = Paint.Style.STROKE
+        strokeWidth = 2f * dp
+        color = 0xFFFF00FF.toInt()
     }
     private val okPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = 0x1AFFFF00
+        style = Paint.Style.STROKE
+        strokeWidth = 2f * dp
+        color = 0xFFFFFF00.toInt()
     }
     // 整条判定条组件轮廓：用户框选的就是整条胶囊，右端圆角必须画出来。
     private val barOutline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0xFF00FF88.toInt()
+        color = 0xFF00FF00.toInt()
         strokeWidth = 2f * dp
     }
     private val ptrHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -55,13 +58,23 @@ class RoiDrawOverlay(context: Context) : View(context) {
     }
     private val hintText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.WHITE
+        color = 0xFFFF00FF.toInt()
         textSize = 13f * dp
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
 
-    private fun sx(n: Float): Float = (roi[0] + n * (roi[2] - roi[0])) * width
-    private fun sy(n: Float): Float = (roi[1] + n * (roi[3] - roi[1])) * height
+    /** 与 cropRoi 严格同源：裁图在 buffer 里的像素矩形 → 屏幕像素。
+     *  不再用 roi 乘以 View 宽高做二次推导，避免窗口装饰/状态栏带来的整体偏移。 */
+    private fun sx(n: Float): Float {
+        val cr = CaptureService.cropRectPx
+        return if (cr != null && cr[4] > 0) (cr[0] + n * (cr[2] - cr[0])) * width / cr[4]
+               else (roi[0] + n * (roi[2] - roi[0])) * width
+    }
+    private fun sy(n: Float): Float {
+        val cr = CaptureService.cropRectPx
+        return if (cr != null && cr[5] > 0) (cr[1] + n * (cr[3] - cr[1])) * height / cr[5]
+               else (roi[1] + n * (roi[3] - roi[1])) * height
+    }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
@@ -75,8 +88,8 @@ class RoiDrawOverlay(context: Context) : View(context) {
             hint(canvas, "等待首帧…")
             return
         }
-        val bx0 = roi[0] * width; val by0 = roi[1] * height
-        val bx1 = roi[2] * width; val by1 = roi[3] * height
+        val bx0 = sx(0f); val by0 = sy(0f)
+        val bx1 = sx(1f); val by1 = sy(1f)
         canvas.drawRect(bx0, by0, bx1, by1, roiPaint)
 
         // 判定条色块只在 ok 且未挂起时画；判定线单独画在最后并置顶，
@@ -91,17 +104,21 @@ class RoiDrawOverlay(context: Context) : View(context) {
         val barRect = RectF(bx0, y0, bx1, y1)
         val barPath = Path().apply { addRoundRect(barRect, radius, radius, Path.Direction.CW) }
 
-        if (showBar) canvas.save()
-        canvas.clipPath(barPath)
-        // 三段色块铺满整条：首段左边界推到框左、末段右边界推到框右，
-        // 蓝色轨道段也归 OK 区，色块大小才与真实判定条一致。
-        for (i in r.zoneType.indices) {
-            val x0 = if (i == 0) bx0 else sx(r.zoneX0[i])
-            val x1 = if (i == r.zoneType.size - 1) bx1 else sx(r.zoneX1[i])
-            val p = if (r.zoneType[i] == 0f) greatPaint else okPaint
-            canvas.drawRect(x0, y0, x1, y1, p)
+        // clip 只在 showBar 分支内做，且必须 save/restore 配对：
+        // 旧版 clipPath 无条件执行、save 却有条件，hold/!ok 时裁剪区残留，
+        // 判定线只画在胶囊矩形里，看起来就是"被色块挡住、卡住"。
+        if (showBar) {
+            canvas.save()
+            canvas.clipPath(barPath)
+            for (i in r.zoneType.indices) {
+                val x0 = if (i == 0) bx0 else sx(r.zoneX0[i])
+                val x1 = if (i == r.zoneType.size - 1) bx1 else sx(r.zoneX1[i])
+                val p = if (r.zoneType[i] == 0f) greatPaint else okPaint
+                canvas.drawRect(x0, y0, x1, y1, p)
+            }
+            canvas.restore()
+            canvas.drawPath(barPath, barOutline)
         }
-        if (showBar) { canvas.restore(); canvas.drawPath(barPath, barOutline) }
 
         // 判定线双层描边：只画本帧真实观测位置，不做任何位置推算。
         // 引擎无观测时 pointerConf=0 / pointerX=-1，此时不画线、也不用旧位置兜底。

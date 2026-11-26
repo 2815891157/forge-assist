@@ -9,6 +9,8 @@ import android.net.Uri
 import android.view.accessibility.AccessibilityManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.Gravity
 import android.widget.Button
@@ -20,16 +22,18 @@ import android.widget.Toast
 class MainActivity : Activity() {
     private lateinit var statusText: TextView
     private lateinit var swDebug: Switch
+    private lateinit var swTest: Switch
 
     private val prefName = CaptureService.PREF_NAME
     private val prefDebug = "debugMode"
+    private val prefTest = "templateTest"
+    private var notifRequested = false
 
     private val isDebugOn: Boolean
         get() = getSharedPreferences(prefName, MODE_PRIVATE).getBoolean(prefDebug, false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        requestNotificationPermission()
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -62,6 +66,16 @@ class MainActivity : Activity() {
             textSize = 12f
             setPadding(0, 6, 0, 10)
         }
+        swTest = Switch(this).apply {
+            text = "测试：改用模板匹配引擎（可单独开启）"
+            textSize = 16f
+            isChecked = getSharedPreferences(prefName, MODE_PRIVATE).getBoolean(prefTest, false)
+        }
+        val testHint = TextView(this).apply {
+            text = "开启后不再使用当前判定引擎，改用按上传的判定条特写做模板匹配的一套独立测试引擎。与调试模式互不依赖。"
+            textSize = 12f
+            setPadding(0, 6, 0, 10)
+        }
         val btnA11y = Button(this).apply { text = "1. 开启无障碍权限" }
         val btnOverlay = Button(this).apply { text = "2. 开启悬浮窗权限" }
         val btnStart = Button(this).apply { text = "启动" }
@@ -74,6 +88,8 @@ class MainActivity : Activity() {
         root.addView(statusText)
         root.addView(swDebug, lp())
         root.addView(dbgHint)
+        root.addView(swTest, lp())
+        root.addView(testHint)
         root.addView(btnA11y, lp())
         root.addView(btnOverlay, lp())
         root.addView(btnStart, lp())
@@ -81,6 +97,10 @@ class MainActivity : Activity() {
 
         swDebug.setOnCheckedChangeListener { _, checked ->
             getSharedPreferences(prefName, MODE_PRIVATE).edit().putBoolean(prefDebug, checked).apply()
+        }
+        swTest.setOnCheckedChangeListener { _, checked ->
+            getSharedPreferences(prefName, MODE_PRIVATE).edit().putBoolean(prefTest, checked).apply()
+            CaptureService.templateTest = checked
         }
         btnA11y.setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         btnOverlay.setOnClickListener {
@@ -92,6 +112,18 @@ class MainActivity : Activity() {
             )
         }
         btnStart.setOnClickListener { startAssist() }
+    }
+
+    /** 通知权限必须在 Activity 真正可见之后申请；onCreate 里直接 requestPermissions
+     *  在部分 ROM 上会被静默吞掉。整个生命周期只弹一次。 */
+    override fun onStart() {
+        super.onStart()
+        if (!notifRequested) {
+            notifRequested = true
+            Handler(Looper.getMainLooper()).post {
+                if (!isFinishing && !isDestroyed) requestNotificationPermission()
+            }
+        }
     }
 
     override fun onResume() {
@@ -106,6 +138,7 @@ class MainActivity : Activity() {
             "无障碍权限：${if (a11y) "已开启" else "未开启"}\n" +
             "悬浮窗权限：${if (ov) "已开启" else "未开启"}\n" +
             "调试模式：${if (isDebugOn) "开（录喂给引擎的画面）" else "关"}\n" +
+            "测试：${if (getSharedPreferences(prefName, MODE_PRIVATE).getBoolean(prefTest, false)) "开（模板匹配引擎）" else "关"}\n" +
             "截图权限：点击悬浮球播放后授权"
     }
 

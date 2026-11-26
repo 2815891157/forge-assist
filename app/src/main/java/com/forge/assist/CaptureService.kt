@@ -55,6 +55,10 @@ class CaptureService : Service() {
         @Volatile var pendingData: Intent? = null
         @Volatile var drawEnabled = false
         @Volatile var EXCLUDE_FROM_CAPTURE = true
+        /** 测试开关：开启后改用模板匹配引擎，不动用户的主引擎。 */
+        @Volatile var templateTest = false
+        /** 本帧裁图在 ImageReader buffer 里的像素矩形：[x0,y0,x1,y1,bufW,bufH]，绘制层同源换算用。 */
+        @Volatile var cropRectPx: IntArray? = null
 
         /** Exclude our overlay from MediaProjection capture WITHOUT FLAG_SECURE
          *  (FLAG_SECURE makes the whole screen unrecordable -> system recorder
@@ -93,6 +97,7 @@ class CaptureService : Service() {
     // 框选引擎：只吃用户框内像素。roi/cross 全部归一化，十字中心即点击点。
     private var barNominal = 0.52f
     private var engine = RoiEngine(barNominal)
+    private val templateEngine = TemplateEngine()
     private var roi = floatArrayOf(0.30f, 0.32f, 0.70f, 0.62f)
     private var cross = floatArrayOf(0.50f, 0.86f)
     @Volatile private var boxEditing = false
@@ -331,6 +336,8 @@ class CaptureService : Service() {
         running = true
         runStartMs = SystemClock.elapsedRealtime()
         debugMode = getSharedPreferences(PREF_NAME, MODE_PRIVATE).getBoolean("debugMode", false)
+        templateTest = getSharedPreferences(PREF_NAME, MODE_PRIVATE).getBoolean("templateTest", false)
+        if (templateTest) toast("测试：改用模板匹配引擎")
         if (debugMode) {
             stopRecorder()
             debugRec = DebugRecorder(this) { msg -> mainHandler.post { toast(msg) } }.also { it.start() }
@@ -518,6 +525,34 @@ class CaptureService : Service() {
 
     private class Crop(val data: IntArray, val w: Int, val h: Int)
 
+    /** 绘制层若未被 setExcludeFromCapture 排除，纯色调试线就会混进裁图，
+     *  引擎与调试录像同时吃到。这里用最近的非调试像素把纯色线填平（垂直+水平各正反两遍）。
+     *  不能用 FLAG_SECURE：那会让整块屏幕无法被 MediaProjection 录制。 */
+    private fun isDebugColor(r: Int, g: Int, b: Int): Boolean =
+        (r > 230 && g < 60 && b < 60) || (g > 230 && r < 60 && b < 60) ||
+        (r > 225 && g > 225 && b < 60) || (r > 200 && b > 200 && g < 80) ||
+        (g > 225 && b > 225 && r < 60)
+
+    private fun scrubDebugColors(d: IntArray, w: Int, h: Int) {
+        fun bad(v: Int): Boolean {
+            val r = (v ushr 16) and 255; val g = (v ushr 8) and 255; val b = v and 255
+            return isDebugColor(r, g, b)
+        }
+        for (x in 0 until w) {
+            var last = 0xFF000000.toInt()
+            for (y in 0 until h) { val i = y * w + x; if (bad(d[i])) d[i] = last else last = d[i] }
+            last = 0xFF000000.toInt()
+            for (y in h - 1 downTo 0) { val i = y * w + x; if (bad(d[i])) d[i] = last else last = d[i] }
+        }
+        for (y in 0 until h) {
+            val base = y * w
+            var last = 0xFF000000.toInt()
+            for (x in 0 until w) { val i = base + x; if (bad(d[i])) d[i] = last else last = d[i] }
+            last = 0xFF000000.toInt()
+            for (x in w - 1 downTo 0) { val i = base + x; if (bad(d[i])) d[i] = last else last = d[i] }
+        }
+    }
+
     @Volatile private var lastCropRect: IntArray? = null
     @Volatile private var latestResult: RoiEngine.Result? = null
     private val drawRunnable = Runnable {
@@ -537,6 +572,7 @@ class CaptureService : Service() {
         val x1 = (roi[2] * w).toInt().coerceIn(x0 + 2, w)
         val y1 = (roi[3] * h).toInt().coerceIn(y0 + 2, h)
         lastCropRect = intArrayOf(x0, y0, x1, y1, w, h)
+        cropRectPx = lastCropRect
         val bw = x1 - x0; val bh = y1 - y0
         val data = IntArray(bw * bh)
         for (y in 0 until bh) System.arraycopy(px, (y0 + y) * w + x0, data, y * bw, bw)
@@ -553,9 +589,12 @@ class CaptureService : Service() {
             val px = extractRgba(img, w, h) ?: return
             if (boxEditing) return
             val c = cropRoi(px, w, h) ?: return
+            // 抹掉混进裁图的纯色调试线：引擎和调试录像都吃这一份干净数据
+            scrubDebugColors(c.data, c.w, c.h)
             val now = SystemClock.elapsedRealtime()
-            val r = engine.feed(c.data, c.w, c.h, now)
-            // 调试录制：喂给引擎的就是这一份 c.data（同一对象、同尺寸），原样入队
+            val r = if (templateTest) templateEngine.feed(c.data, c.w, c.h, now)
+                    else engine.feed(c.data, c.w, c.h, now)
+            // 调试录制：与喂给引擎的是同一份（已去绘制线）数据，原样入队
             if (debugMode && c.data.isNotEmpty()) {
                 debugRec?.enqueue(c.data, c.w, c.h, (now - runStartMs) * 1000L)
             }
@@ -584,9 +623,10 @@ class CaptureService : Service() {
             else -> "识别中 · 填充 ${String.format("%.2f", r.barFill)}"
         }
         val cr = lastCropRect
+        val tag = if (templateTest) " [模板测试]" else ""
         val msg = if (debugMode && cr != null)
-            "$base  ROIpx[${cr[0]},${cr[1]}~${cr[2]},${cr[3]}] / ${cr[4]}x${cr[5]}"
-        else base
+            "$base$tag  ROIpx[${cr[0]},${cr[1]}~${cr[2]},${cr[3]}] / ${cr[4]}x${cr[5]}"
+        else base + tag
         if (msg != lastFrameStatus) { lastFrameStatus = msg; statusText = msg; panel?.setStatus(msg) }
     }
 
@@ -722,6 +762,7 @@ class CaptureService : Service() {
             removeBoxEditor()
             saveRoiPrefs()
             engine.reset()
+            templateEngine.reset()
             applyDrawVisibility()
             setStatus("框位已保存，识别恢复")
         }
