@@ -27,7 +27,6 @@ class MainActivity : Activity() {
     private val prefName = CaptureService.PREF_NAME
     private val prefDebug = "debugMode"
     private val prefTest = "templateTest"
-    private var notifRequested = false
 
     private val isDebugOn: Boolean
         get() = getSharedPreferences(prefName, MODE_PRIVATE).getBoolean(prefDebug, false)
@@ -67,12 +66,12 @@ class MainActivity : Activity() {
             setPadding(0, 6, 0, 10)
         }
         swTest = Switch(this).apply {
-            text = "测试：改用模板匹配引擎（可单独开启）"
+            text = "测试：模板匹配成功即点击（可单独开启）"
             textSize = 16f
             isChecked = getSharedPreferences(prefName, MODE_PRIVATE).getBoolean(prefTest, false)
         }
         val testHint = TextView(this).apply {
-            text = "开启后不再使用当前判定引擎，改用按上传的判定条特写做模板匹配的一套独立测试引擎。与调试模式互不依赖。"
+            text = "开启后不走判定引擎：只把框内画面与上传的判定条特写做模板匹配，匹配成功就点一次。与调试模式互不依赖。"
             textSize = 12f
             setPadding(0, 6, 0, 10)
         }
@@ -101,6 +100,7 @@ class MainActivity : Activity() {
         swTest.setOnCheckedChangeListener { _, checked ->
             getSharedPreferences(prefName, MODE_PRIVATE).edit().putBoolean(prefTest, checked).apply()
             CaptureService.templateTest = checked
+            CaptureService.instance?.refreshDraw()
         }
         btnA11y.setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         btnOverlay.setOnClickListener {
@@ -114,21 +114,20 @@ class MainActivity : Activity() {
         btnStart.setOnClickListener { startAssist() }
     }
 
-    /** 通知权限必须在 Activity 真正可见之后申请；onCreate 里直接 requestPermissions
-     *  在部分 ROM 上会被静默吞掉。整个生命周期只弹一次。 */
-    override fun onStart() {
-        super.onStart()
-        if (!notifRequested) {
-            notifRequested = true
-            Handler(Looper.getMainLooper()).post {
-                if (!isFinishing && !isDestroyed) requestNotificationPermission()
-            }
-        }
-    }
-
+    /** 通知权限在 Activity 真正 resumed 之后 post 申请。
+     *  onCreate/onStart 阶段部分 ROM 会静默吞掉 requestPermissions；
+     *  每次 onResume 都复查，只要没授予就再发，被吞了也能自愈；授予后不再弹。 */
     override fun onResume() {
         super.onResume()
         refreshStatus()
+        if (Build.VERSION.SDK_INT >= 33 && !granted(android.Manifest.permission.POST_NOTIFICATIONS)) {
+            Handler(Looper.getMainLooper()).post {
+                if (!isFinishing && !isDestroyed &&
+                    !granted(android.Manifest.permission.POST_NOTIFICATIONS)) {
+                    requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 3002)
+                }
+            }
+        }
     }
 
     private fun refreshStatus() {
@@ -138,7 +137,8 @@ class MainActivity : Activity() {
             "无障碍权限：${if (a11y) "已开启" else "未开启"}\n" +
             "悬浮窗权限：${if (ov) "已开启" else "未开启"}\n" +
             "调试模式：${if (isDebugOn) "开（录喂给引擎的画面）" else "关"}\n" +
-            "测试：${if (getSharedPreferences(prefName, MODE_PRIVATE).getBoolean(prefTest, false)) "开（模板匹配引擎）" else "关"}\n" +
+            "测试：${if (getSharedPreferences(prefName, MODE_PRIVATE).getBoolean(prefTest, false)) "开（匹配即点击）" else "关"}\n" +
+            "通知权限：${if (Build.VERSION.SDK_INT < 33 || granted(android.Manifest.permission.POST_NOTIFICATIONS)) "已开启" else "未开启"}\n" +
             "截图权限：点击悬浮球播放后授权"
     }
 
@@ -163,12 +163,6 @@ class MainActivity : Activity() {
 
     private fun granted(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
 
-    private fun requestNotificationPermission() {
-        if (Build.VERSION.SDK_INT >= 33 && !granted(android.Manifest.permission.POST_NOTIFICATIONS)) {
-            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 3002)
-        }
-    }
-
     /** 调试模式需要把视频写进相册：低版本要写外部存储，33+ 申请媒体读取（保存本身走 MediaStore 不需额外权限）。 */
     private fun mediaPermsNeeded(): List<String> {
         if (!isDebugOn) return emptyList()
@@ -190,10 +184,8 @@ class MainActivity : Activity() {
             Toast.makeText(this, "请先开启悬浮窗权限", Toast.LENGTH_SHORT).show()
             return
         }
+        // 通知权限由 onResume 独立申请，这里只管调试录屏的媒体权限，避免双弹。
         val need = ArrayList<String>()
-        if (Build.VERSION.SDK_INT >= 33 && !granted(android.Manifest.permission.POST_NOTIFICATIONS)) {
-            need.add(android.Manifest.permission.POST_NOTIFICATIONS)
-        }
         need.addAll(mediaPermsNeeded())
         if (need.isNotEmpty()) {
             requestPermissions(need.toTypedArray(), 3001)
@@ -212,6 +204,14 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 3001) startServiceAndExit()
+        when (requestCode) {
+            3001 -> startServiceAndExit()
+            3002 -> {
+                if (Build.VERSION.SDK_INT >= 33 && !granted(android.Manifest.permission.POST_NOTIFICATIONS)) {
+                    Toast.makeText(this, "通知权限未开启：可在系统设置里手动打开", Toast.LENGTH_LONG).show()
+                }
+                refreshStatus()
+            }
+        }
     }
 }

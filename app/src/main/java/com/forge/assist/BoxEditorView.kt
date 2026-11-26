@@ -102,10 +102,14 @@ class BoxEditorView(
         finishRect.set(left, finishTop, left + finishW, finishTop + finishH)
     }
 
+    /** 与 cropRoi / 绘制层 / 点击同源：一律用物理屏像素，不用本 View 的实测宽高。 */
+    private fun baseW(): Float = (CaptureService.physW.takeIf { it > 0 } ?: width).toFloat()
+    private fun baseH(): Float = (CaptureService.physH.takeIf { it > 0 } ?: height).toFloat()
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val w = width.toFloat()
-        val h = height.toFloat()
+        val w = baseW()
+        val h = baseH()
         if (w < 1f || h < 1f) return
 
         val x0 = roi[0] * w; val y0 = roi[1] * h
@@ -147,8 +151,8 @@ class BoxEditorView(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        val w = width.toFloat()
-        val h = height.toFloat()
+        val w = baseW()
+        val h = baseH()
         if (w < 1f || h < 1f) return false
         val x = event.x
         val y = event.y

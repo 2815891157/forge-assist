@@ -55,10 +55,12 @@ class CaptureService : Service() {
         @Volatile var pendingData: Intent? = null
         @Volatile var drawEnabled = false
         @Volatile var EXCLUDE_FROM_CAPTURE = true
-        /** 测试开关：开启后改用模板匹配引擎，不动用户的主引擎。 */
+        /** 测试开关：开启后只跑模板匹配，匹配成功就点，不走主引擎。 */
         @Volatile var templateTest = false
-        /** 本帧裁图在 ImageReader buffer 里的像素矩形：[x0,y0,x1,y1,bufW,bufH]，绘制层同源换算用。 */
-        @Volatile var cropRectPx: IntArray? = null
+        /** 唯一坐标基准：物理屏像素。框选/裁图/绘制/点击全部换算到它，
+         *  不再依赖任何 View 实测宽，也不假设各窗口宽度恰好相等。 */
+        @Volatile var physW = 0
+        @Volatile var physH = 0
 
         /** Exclude our overlay from MediaProjection capture WITHOUT FLAG_SECURE
          *  (FLAG_SECURE makes the whole screen unrecordable -> system recorder
@@ -114,13 +116,6 @@ class CaptureService : Service() {
     private var screenW = 0
     private var screenH = 0
     private var densityDpi = 1
-    private var scaleX = 1f
-    private var scaleY = 1f
-    // 绘制层 View 的实际宽高（含/不含系统装饰与 getRealMetrics 常不一致）。
-    // roi 是相对这个 View 归一化的；cropRoi 必须按同一基准换算到 ImageReader 像素，
-    // 否则裁图与绿框整体错位（实机表现为判定线恒定偏右约 20~25px）。
-    @Volatile private var drawW = 0
-    @Volatile private var drawH = 0
 
     private var fgStarted = false
     private var fgType = 0
@@ -491,12 +486,14 @@ class CaptureService : Service() {
         try {
             if (!running || projection !== p) return
             refreshMetrics()
-            val cw = (screenW / 2).let { it - (it % 2) }.coerceAtLeast(2)
-            val ch = (screenH / 2).let { it - (it % 2) }.coerceAtLeast(2)
-            scaleX = screenW.toFloat() / cw
-            scaleY = screenH.toFloat() / ch
+            // 全分辨率：金环/白锤/竖线只有几像素宽，半分辨率插值会把颜色响应抹平，
+            // 引擎 detectPointer 直接失效。density 与 buffer 尺寸配套（都是物理屏），
+            // VirtualDisplay 内应用看到的 dp 尺寸才和真实屏幕一致，不会重新布局。
+            val cw = screenW.let { it - (it % 2) }.coerceAtLeast(2)
+            val ch = screenH.let { it - (it % 2) }.coerceAtLeast(2)
             releaseCapture()
-            val reader = ImageReader.newInstance(cw, ch, PixelFormat.RGBA_8888, 3)
+            // 缓冲加大：调试录制/主线程忙时不至于把中间帧全丢掉。
+            val reader = ImageReader.newInstance(cw, ch, PixelFormat.RGBA_8888, 6)
             reader.setOnImageAvailableListener({ r -> processImage(r) }, captureHandler)
             imageReader = reader
             virtualDisplay = p.createVirtualDisplay("forge-capture", cw, ch, densityDpi.coerceAtLeast(1), 16, reader.surface, null, captureHandler)
@@ -538,6 +535,11 @@ class CaptureService : Service() {
             val r = (v ushr 16) and 255; val g = (v ushr 8) and 255; val b = v and 255
             return isDebugColor(r, g, b)
         }
+        // 先扫一遍：没有绘制线就整帧跳过，别每帧白跑 4 遍全裁图拖慢取帧线程。
+        var any = false
+        var i = 0
+        while (i < d.size) { if (bad(d[i])) { any = true; break }; i += 3 }
+        if (!any) return
         for (x in 0 until w) {
             var last = 0xFF000000.toInt()
             for (y in 0 until h) { val i = y * w + x; if (bad(d[i])) d[i] = last else last = d[i] }
@@ -560,11 +562,17 @@ class CaptureService : Service() {
         if (running) { showResult(r); maybeUpdateFrameStatus(r) }
     }
 
-    /** 只把用户框内的像素交给引擎，其余画面一律不看。
-     *  roi 是相对整个物理屏幕归一化的；VirtualDisplay 的 buffer 就是整屏等比缩小版，
-     *  所以直接乘 buffer 宽高即可。绝不再经过任何 View 实测宽做二次换算——
-     *  框选层与绘制层曾因 FLAG_LAYOUT_NO_LIMITS 不同而有不同宽度，
-     *  那个差值会让裁图整体偏移，调试视频、色块、判定线会一起错位。 */
+    /** 开关切换时让绘制层重画一次（测试模式的说明文字/主模式的色块要跟着换）。 */
+    fun refreshDraw() {
+        mainHandler.post {
+            serviceDraw?.invalidate()
+            TapService.instance?.invalidateDraw()
+        }
+    }
+
+    /** 只把用户框内的像素交给引擎。roi 是相对物理屏归一化的，
+     *  buffer 是物理屏的等比缩放，因此 roi*bufferW 就是正确的 buffer 像素坐标。
+     *  框选层、绘制层、点击一律用 physW/physH，全链路只有一个基准。 */
     private fun cropRoi(px: IntArray, w: Int, h: Int): Crop? {
         if (w < 8 || h < 8) return null
         val x0 = (roi[0] * w).toInt().coerceIn(0, w - 2)
@@ -572,7 +580,6 @@ class CaptureService : Service() {
         val x1 = (roi[2] * w).toInt().coerceIn(x0 + 2, w)
         val y1 = (roi[3] * h).toInt().coerceIn(y0 + 2, h)
         lastCropRect = intArrayOf(x0, y0, x1, y1, w, h)
-        cropRectPx = lastCropRect
         val bw = x1 - x0; val bh = y1 - y0
         val data = IntArray(bw * bh)
         for (y in 0 until bh) System.arraycopy(px, (y0 + y) * w + x0, data, y * bw, bw)
@@ -592,15 +599,20 @@ class CaptureService : Service() {
             // 抹掉混进裁图的纯色调试线：引擎和调试录像都吃这一份干净数据
             scrubDebugColors(c.data, c.w, c.h)
             val now = SystemClock.elapsedRealtime()
-            val r = if (templateTest) templateEngine.feed(c.data, c.w, c.h, now)
-                    else engine.feed(c.data, c.w, c.h, now)
             // 调试录制：与喂给引擎的是同一份（已去绘制线）数据，原样入队
             if (debugMode && c.data.isNotEmpty()) {
                 debugRec?.enqueue(c.data, c.w, c.h, (now - runStartMs) * 1000L)
             }
-            // 只画最新一帧：普通 post 会在主线程忙时堆积多个旧 Runnable，
-            // 画出的判定线永远是几十毫秒前的旧帧，高速时看起来就是"一直在后面追"。
-            // 这里不做任何位置推算，只保证队列里最多一个、且它读的是最新结果。
+            if (templateTest) {
+                // 测试模式只做一件事：模板匹配成功（上升沿）就发一次点击。
+                // 不调主引擎、不算判定线、不调 shouldTap。
+                if (templateEngine.match(c.data, c.w, c.h)) requestTapAtCross()
+                // 不构造 Result、不进主绘制链路：绘制层自己读 templateTest 画一行说明。
+                return
+            }
+            val r = engine.feed(c.data, c.w, c.h, now)
+            // 只画最新一帧：普通 post 会在主线程忙时堆积多个旧 Runnable。
+            // 不做任何位置推算，只保证队列里最多一个、且它读的是最新结果。
             latestResult = r
             mainHandler.removeCallbacks(drawRunnable)
             mainHandler.post(drawRunnable)
@@ -623,9 +635,10 @@ class CaptureService : Service() {
             else -> "识别中 · 填充 ${String.format("%.2f", r.barFill)}"
         }
         val cr = lastCropRect
-        val tag = if (templateTest) " [模板测试]" else ""
+        val tag = if (templateTest)
+            " [模板测试 相似 " + String.format("%.2f", templateEngine.lastBest) + "]" else ""
         val msg = if (debugMode && cr != null)
-            "$base$tag  ROIpx[${cr[0]},${cr[1]}~${cr[2]},${cr[3]}] / ${cr[4]}x${cr[5]}"
+            "$base$tag  屏${physW}x${physH} 裁[${cr[0]},${cr[1]}~${cr[2]},${cr[3]}]/${cr[4]}x${cr[5]}"
         else base + tag
         if (msg != lastFrameStatus) { lastFrameStatus = msg; statusText = msg; panel?.setStatus(msg) }
     }
@@ -634,8 +647,8 @@ class CaptureService : Service() {
     private fun requestTapAtCross() {
         if (!running) return
         if (!inFlight.compareAndSet(false, true)) return
-        val x = cross[0] * screenW
-        val y = cross[1] * screenH
+        val x = cross[0] * physW
+        val y = cross[1] * physH
         val expiry = Runnable { inFlight.set(false) }
         mainHandler.postDelayed(expiry, 160)
         mainHandler.post {
@@ -677,17 +690,20 @@ class CaptureService : Service() {
 
     /** 「标」按钮：当前框内应是满宽青色时间条，量一次 barNominal 并持久化。 */
     private fun calibrateBar() {
-        val px = rgbaBuf
-        val w = frameW
-        val h = frameH
-        if (px == null || w < 8 || h < 8) { toast("还没有画面，先开始识别"); return }
-        val c = cropRoi(px, w, h) ?: return
-        val v = RoiEngine.measureBarNominal(c.data, c.w, c.h)
-        if (v <= 0f) { toast("框内没量到青条，调整框后再标"); return }
-        barNominal = v
-        engine = RoiEngine(barNominal)
-        saveRoiPrefs()
-        toast("标定完成 barNominal=${String.format("%.3f", v)}")
+        // 原来在主线程读 capture 线程正在写的 rgbaBuf（数据竞争）。整段挪到取帧线程。
+        captureHandler.post {
+            val px = rgbaBuf
+            val w = frameW
+            val h = frameH
+            if (px == null || w < 8 || h < 8) { toast("还没有画面，先开始识别"); return@post }
+            val c = cropRoi(px, w, h) ?: return@post
+            val v = RoiEngine.measureBarNominal(c.data, c.w, c.h)
+            if (v <= 0f) { toast("框内没量到青条，调整框后再标"); return@post }
+            barNominal = v
+            engine = RoiEngine(barNominal)
+            saveRoiPrefs()
+            toast("标定完成 barNominal=${String.format("%.3f", v)}")
+        }
     }
 
     private fun extractRgba(img: Image, w: Int, h: Int): IntArray? {
@@ -710,7 +726,11 @@ class CaptureService : Service() {
             // 且每行只有一次 bulk get，比逐像素三次 absolute get 更快。
             val rowBytes = w * pxStride
             val rowBuf = ByteArray(rowBytes)
-            outer@ for (y in 0 until h) {
+            // 引擎只吃 ROI，没必要把整帧逐像素拆包。只解 ROI 覆盖的行，
+            // 其余行不会被 cropRoi 读取。全分辨率下这一步省掉约 70% 逐像素工作量。
+            val ry0 = (roi[1] * h).toInt().coerceIn(0, h - 1)
+            val ry1 = (roi[3] * h).toInt().coerceIn(ry0 + 1, h)
+            outer@ for (y in ry0 until ry1) {
                 val rowStart = y * rowStride
                 if (rowStart + rowBytes > limit) break@outer
                 buf.position(rowStart)
@@ -806,17 +826,28 @@ class CaptureService : Service() {
 
     private fun applyDrawVisibility() {
         if (!running || boxEditing) { removeDrawOverlayNow(); return }
+        // 以前 tap 存在时只 showDraw、不移除已挂的 serviceDraw，
+        // 两个不同窗口的绘制层同时存在 → 两条青线各自等自己的 VSync → 看着像"追不上"。
+        removeServiceDrawOnly()
         val tap = TapService.instance
         if (tap != null) tap.showDraw(roi) else addServiceDrawOverlay()
     }
 
+    private fun removeServiceDrawOnly() {
+        serviceDraw?.let { try { wm?.removeViewImmediate(it) } catch (_: Throwable) {} }
+        serviceDraw = null; serviceDrawParams = null
+    }
+
     private fun showResult(r: RoiEngine.Result) {
-        TapService.instance?.updateDraw(r, roi)
-        serviceDraw?.let {
-            if (it.width > 0) { drawW = it.width; drawH = it.height }
-            it.result = r
-            it.roi = roi.copyOf()
-            it.invalidate()
+        // 只更新真正在显示的那一份，绝不两条路径都喂。
+        if (serviceDraw != null) {
+            serviceDraw?.let {
+                it.result = r
+                it.roi = roi.copyOf()
+                it.invalidate()
+            }
+        } else {
+            TapService.instance?.updateDraw(r, roi)
         }
     }
 
@@ -826,7 +857,6 @@ class CaptureService : Service() {
             val w = wm ?: (getSystemService(WINDOW_SERVICE) as WindowManager).also { wm = it }
             val v = RoiDrawOverlay(this).apply {
                 roi = this@CaptureService.roi.copyOf()
-                post { if (width > 0) { this@CaptureService.drawW = width; this@CaptureService.drawH = height } }
             }
             val lp = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
@@ -904,6 +934,8 @@ class CaptureService : Service() {
         }
         if (pw > 0) screenW = pw
         if (ph > 0) screenH = ph
+        physW = screenW
+        physH = screenH
         if (m.densityDpi > 0) densityDpi = m.densityDpi
     }
 

@@ -43,7 +43,7 @@ class DebugRecorder(
     companion object {
         private const val TAG = "DebugRecorder"
         private const val MIME = "video/avc"
-        private const val FPS = 30
+        private const val FPS = 60
         private const val IFRAME = 1
     }
 
@@ -65,11 +65,13 @@ class DebugRecorder(
     private var pendingUri: Uri? = null
     private var outFile: File? = null
     private var frames = 0
+    private val pending = java.util.concurrent.atomic.AtomicInteger(0)
 
     fun start() {
         stop()
         active = true
         frames = 0
+        pending.set(0)
         firstPtsUs = -1L
         val t = HandlerThread("DebugRecorder").also { it.start() }
         thread = t
@@ -79,15 +81,21 @@ class DebugRecorder(
 
     fun isActive() = active
 
-    /** argb 必须与喂给引擎的是同一份数据；调用后请勿再修改它。 */
+    /** argb 必须与喂给引擎的是同一份数据；调用后请勿再修改它。
+     *  有界队列：编码跟不上就丢这一帧，不让 Runnable 抱着 IntArray 堆积，
+     *  否则一开调试模式，取帧线程被内存/GC 拖慢，帧序列和不开调试时完全不同。 */
     fun enqueue(argb: IntArray, w: Int, h: Int, ptsUs: Long) {
         if (!active || w < 2 || h < 2) return
         val hd = handler ?: return
+        if (pending.get() >= 3) return
+        pending.incrementAndGet()
         hd.post {
             try {
                 encodeFrame(argb, w, h, ptsUs)
             } catch (t: Throwable) {
                 Log.w(TAG, "encodeFrame failed", t)
+            } finally {
+                pending.decrementAndGet()
             }
         }
     }

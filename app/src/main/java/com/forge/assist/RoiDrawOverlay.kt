@@ -63,34 +63,32 @@ class RoiDrawOverlay(context: Context) : View(context) {
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
 
-    /** 与 cropRoi 严格同源：裁图在 buffer 里的像素矩形 → 屏幕像素。
-     *  不再用 roi 乘以 View 宽高做二次推导，避免窗口装饰/状态栏带来的整体偏移。 */
+    /** 全链路唯一基准 = 物理屏像素。Canvas 单位就是物理像素（窗口 TOP|START 全屏、无缩放），
+     *  所以直接乘 physW/physH；绝不乘 View.width —— 那会随系统栏/窗口策略变化而整体错位。 */
     private fun sx(n: Float): Float {
-        val cr = CaptureService.cropRectPx
-        return if (cr != null && cr[4] > 0) (cr[0] + n * (cr[2] - cr[0])) * width / cr[4]
-               else (roi[0] + n * (roi[2] - roi[0])) * width
+        val pw = CaptureService.physW.takeIf { it > 0 } ?: width
+        return (roi[0] + n * (roi[2] - roi[0])) * pw
     }
     private fun sy(n: Float): Float {
-        val cr = CaptureService.cropRectPx
-        return if (cr != null && cr[5] > 0) (cr[1] + n * (cr[3] - cr[1])) * height / cr[5]
-               else (roi[1] + n * (roi[3] - roi[1])) * height
-    }
-
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        if (w > 0 && h > 0) { TapService.drawW = w; TapService.drawH = h }
+        val ph = CaptureService.physH.takeIf { it > 0 } ?: height
+        return (roi[1] + n * (roi[3] - roi[1])) * ph
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        val bx0 = sx(0f); val by0 = sy(0f)
+        val bx1 = sx(1f); val by1 = sy(1f)
+        canvas.drawRect(bx0, by0, bx1, by1, roiPaint)
+        // 测试模式：只画框 + 一行说明。不碰 Result（可能为空），不画色块/判定线。
+        if (CaptureService.templateTest) {
+            hint(canvas, "模板测试：匹配成功即点击", by0, by1)
+            return
+        }
         val r = result
         if (r == null) {
             hint(canvas, "等待首帧…")
             return
         }
-        val bx0 = sx(0f); val by0 = sy(0f)
-        val bx1 = sx(1f); val by1 = sy(1f)
-        canvas.drawRect(bx0, by0, bx1, by1, roiPaint)
 
         // 判定条色块只在 ok 且未挂起时画；判定线单独画在最后并置顶，
         // 不被 hold / !ok 的提前 return 吞掉（高速失锁时蓝线会"愣在原地"）。

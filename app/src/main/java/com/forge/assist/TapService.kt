@@ -49,15 +49,11 @@ class TapService : AccessibilityService() {
         var instance: TapService? = null
 
         /** 绘制层 View 实测宽高。cropRoi 必须用它换算，否则与绿框错位。 */
-        @Volatile var drawW = 0
-        @Volatile var drawH = 0
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var drawView: RoiDrawOverlay? = null
     private var drawWm: WindowManager? = null
-    private var scaleX = 1f
-    private var scaleY = 1f
     private var gestureWarned = false
 
     override fun onServiceConnected() {
@@ -100,11 +96,6 @@ class TapService : AccessibilityService() {
         runOnMain { showDrawInternal(roi) }
     }
 
-    /** 屏幕旋转后只更新窗口缩放（ROI 本身是归一化的，无需重算） */
-    fun updateScale(sx: Float, sy: Float) {
-        runOnMain { scaleX = sx; scaleY = sy }
-    }
-
     fun updateDraw(r: RoiEngine.Result, roi: FloatArray) {
         runOnMain {
             drawView?.let {
@@ -113,6 +104,10 @@ class TapService : AccessibilityService() {
                 it.invalidate()
             }
         }
+    }
+
+    fun invalidateDraw() {
+        runOnMain { drawView?.invalidate() }
     }
 
     fun hideDraw() {
