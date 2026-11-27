@@ -102,18 +102,29 @@ class BoxEditorView(
         finishRect.set(left, finishTop, left + finishW, finishTop + finishH)
     }
 
-    /** 与 cropRoi / 绘制层 / 点击同源：一律用物理屏像素，不用本 View 的实测宽高。 */
+    /** roi 一律相对「物理屏绝对像素」归一化，绝不能用 View.width 当分母：
+     *  横屏 / OEM 窗口策略下 View.width 与 physW 不相等，分母偏大就会让 roi 整体偏小，
+     *  cropRoi 裁出来的窗口左移 —— 右边丢失、左边多余，而框选时看着完全跟手。 */
     private fun baseW(): Float = (CaptureService.physW.takeIf { it > 0 } ?: width).toFloat()
     private fun baseH(): Float = (CaptureService.physH.takeIf { it > 0 } ?: height).toFloat()
+    /** 本窗口左上角在物理屏上的位置：把 View 局部坐标换算成物理屏绝对坐标。 */
+    private fun screenOff(): IntArray {
+        val l = IntArray(2)
+        try { getLocationOnScreen(l) } catch (_: Throwable) {}
+        return l
+    }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val w = baseW()
         val h = baseH()
         if (w < 1f || h < 1f) return
+        val off = screenOff()
+        val ox = off[0].toFloat(); val oy = off[1].toFloat()
 
-        val x0 = roi[0] * w; val y0 = roi[1] * h
-        val x1 = roi[2] * w; val y1 = roi[3] * h
+        // roi 是物理屏绝对坐标，画到本 View 上要减掉窗口在屏幕上的偏移。
+        val x0 = roi[0] * w - ox; val y0 = roi[1] * h - oy
+        val x1 = roi[2] * w - ox; val y1 = roi[3] * h - oy
 
         canvas.drawRect(x0, y0, x1, y1, fill)
         canvas.drawRect(x0, y0, x1, y1, border)
@@ -124,13 +135,13 @@ class BoxEditorView(
             canvas.drawCircle(pts[i * 2], pts[i * 2 + 1], handleR, handleEdge)
         }
 
-        val cx = cross[0] * w
-        val cy = cross[1] * h
+        val cx = cross[0] * w - ox
+        val cy = cross[1] * h - oy
         canvas.drawRect(cx - crossHalf, cy - 4f * density, cx + crossHalf, cy + 4f * density, crossPaint)
         canvas.drawRect(cx - 4f * density, cy - crossHalf, cx + 4f * density, cy + crossHalf, crossPaint)
 
-        // 顶部「完成框选」按钮（编辑层的固定出口）
-        layoutFinish(w)
+        // 顶部「完成框选」按钮（编辑层的固定出口）：按钮在 View 局部坐标里居中。
+        layoutFinish(width.toFloat())
         val rr = 10f * density
         canvas.drawRoundRect(finishRect, rr, rr, finishBg)
         val ty = finishRect.centerY() - (finishText.descent() + finishText.ascent()) / 2f
@@ -154,38 +165,37 @@ class BoxEditorView(
         val w = baseW()
         val h = baseH()
         if (w < 1f || h < 1f) return false
-        // 绘制用 physW/physH，触摸事件是 View 局部坐标；两者不等时按比例换算，
-        // 否则「框选时看着对齐、实际裁图偏左」就是这么来的。
-        val kx = if (width > 0) w / width else 1f
-        val ky = if (height > 0) h / height else 1f
-        val x = event.x * kx
-        val y = event.y * ky
-        val nx = clamp01(x / w)
-        val ny = clamp01(y / h)
+        val off = screenOff()
+        val ox = off[0]; val oy = off[1]
+        // 命中/拖动一律在 View 局部坐标里做；归一化用「窗口偏移 + 局部坐标」的
+        // 物理屏绝对像素 / physW，不再除 View.width（那才是左偏的来源）。
+        val ex = event.x; val ey = event.y
+        val nx = clamp01((ox + ex) / w)
+        val ny = clamp01((oy + ey) / h)
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                layoutFinish(w)
-                if (finishRect.contains(x, y)) {
+                layoutFinish(width.toFloat())
+                if (finishRect.contains(ex, ey)) {
                     post { onRequestFinish() }
                     return true
                 }
-                val x0 = roi[0] * w; val y0 = roi[1] * h
-                val x1 = roi[2] * w; val y1 = roi[3] * h
+                val x0 = roi[0] * w - ox; val y0 = roi[1] * h - oy
+                val x1 = roi[2] * w - ox; val y1 = roi[3] * h - oy
                 val pts = floatArrayOf(x0, y0, x1, y0, x0, y1, x1, y1)
                 corner = -1
                 for (i in 0..3) {
-                    if (abs(x - pts[i * 2]) <= handleR && abs(y - pts[i * 2 + 1]) <= handleR) {
+                    if (abs(ex - pts[i * 2]) <= handleR && abs(ey - pts[i * 2 + 1]) <= handleR) {
                         corner = i; break
                     }
                 }
-                val cx = cross[0] * w; val cy = cross[1] * h
+                val cx = cross[0] * w - ox; val cy = cross[1] * h - oy
                 when {
                     corner >= 0 -> mode = Mode.RESIZE
-                    abs(x - cx) <= crossHit && abs(y - cy) <= crossHit -> mode = Mode.CROSS
-                    x >= x0 - touchSlop && x <= x1 + touchSlop && y >= y0 - touchSlop && y <= y1 + touchSlop -> {
+                    abs(ex - cx) <= crossHit && abs(ey - cy) <= crossHit -> mode = Mode.CROSS
+                    ex >= x0 - touchSlop && ex <= x1 + touchSlop && ey >= y0 - touchSlop && ey <= y1 + touchSlop -> {
                         mode = Mode.MOVE
-                        grabDx = x - x0; grabDy = y - y0
+                        grabDx = ex - x0; grabDy = ey - y0
                     }
                     else -> mode = Mode.NONE
                 }
@@ -196,8 +206,8 @@ class BoxEditorView(
                 when (mode) {
                     Mode.MOVE -> {
                         val rw = roi[2] - roi[0]; val rh = roi[3] - roi[1]
-                        val nx0 = clamp01((x - grabDx) / w)
-                        val ny0 = clamp01((y - grabDy) / h)
+                        val nx0 = clamp01((ox + ex - grabDx) / w)
+                        val ny0 = clamp01((oy + ey - grabDy) / h)
                         roi[0] = nx0; roi[1] = ny0
                         roi[2] = min(1f, nx0 + rw); roi[3] = min(1f, ny0 + rh)
                     }

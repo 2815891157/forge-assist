@@ -52,15 +52,21 @@ class RoiDrawOverlay(context: Context) : View(context) {
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
 
-    /** 全链路唯一基准 = 物理屏像素。Canvas 单位就是物理像素（窗口 TOP|START 全屏、无缩放），
-     *  所以直接乘 physW/physH；绝不乘 View.width —— 那会随系统栏/窗口策略变化而整体错位。 */
+    /** 全链路唯一基准 = 物理屏绝对像素。roi 乘 physW/physH 后，还要减掉本窗口在
+     *  屏幕上的偏移（TYPE_ACCESSIBILITY_OVERLAY 与框选层的窗口位置可能不同），
+     *  才能画到 View 的局部坐标系里。绝不乘 View.width —— 它会随系统栏/OEM 策略变化。 */
+    private fun screenOff(): IntArray {
+        val l = IntArray(2)
+        try { getLocationOnScreen(l) } catch (_: Throwable) {}
+        return l
+    }
     private fun sx(n: Float): Float {
         val pw = CaptureService.physW.takeIf { it > 0 } ?: width
-        return (roi[0] + n * (roi[2] - roi[0])) * pw
+        return (roi[0] + n * (roi[2] - roi[0])) * pw - screenOff()[0]
     }
     private fun sy(n: Float): Float {
         val ph = CaptureService.physH.takeIf { it > 0 } ?: height
-        return (roi[1] + n * (roi[3] - roi[1])) * ph
+        return (roi[1] + n * (roi[3] - roi[1])) * ph - screenOff()[1]
     }
 
     override fun onDraw(canvas: Canvas) {
