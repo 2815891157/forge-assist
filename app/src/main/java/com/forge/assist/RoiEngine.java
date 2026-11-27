@@ -158,7 +158,6 @@ public final class RoiEngine {
 
         int warmCnt = 0, paperCnt = 0, sum = 0;
         int[] rowPaper = new int[h];
-        int[] rowWarm = new int[h];
         int[] rowWhite = new int[h];
         for (int y = 0; y < h; ++y) {
             int row = y * w;
@@ -167,20 +166,38 @@ public final class RoiEngine {
                 int r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
                 sum += r + g + b;
                 if (isOverlay(r, g, b)) continue;
-                if (isWarm(r, g, b)) { warmCnt++; rowWarm[y]++; }
+                if (isWarm(r, g, b)) warmCnt++;
                 if (isPaper(r, g, b)) { paperCnt++; rowPaper[y]++; }
                 if (isWhiteMask(r, g, b)) rowWhite[y]++;
             }
         }
         float meanBrightness = sum / (3f * w * h);
 
-        // 判定线检测：搜索区上界取上一帧条带上沿，随画面自适应，不写死坐标
-        int ptrY1 = lastBandY0 > 0 ? Math.max(8, lastBandY0 - 3)
-                                   : Math.max(8, (int) (0.62f * h));
+        // ① 先在本帧内定出判定条带：只靠暖色行剖面的相对峰值，不假设条在画面哪一行。
+        int[] rpAll = rowProfile(argb, w, 0, w, 0);
+        int rmaxAll = max(rpAll);
+        int[] rrun = null;
+        if (rmaxAll >= Math.max(4, (int) (0.03f * w))) {
+            rrun = longestRun(where(rpAll, 0.30f * rmaxAll), 2);
+            if (rrun != null && rrun[1] - rrun[0] + 1 < 2) rrun = null;
+        }
+        int jy0 = -1, jy1 = -1, bandH = 0;
+        if (rrun != null) {
+            jy0 = rrun[0]; jy1 = rrun[1] + 1; bandH = jy1 - jy0;
+            lastBandY0 = jy0;
+        }
+
+        // ② 判定线搜索区上界 = 本帧条带上沿；定条失败退到上一帧，再不行扫全高。
+        //    不再写死 0.62*h 之类的比例。
+        int ptrY1;
+        if (jy0 > 0) ptrY1 = Math.max(8, jy0 - 2);
+        else if (lastBandY0 > 0) ptrY1 = Math.max(8, lastBandY0 - 2);
+        else ptrY1 = h;
         float[] det = detectPointer(argb, w, h, Math.min(ptrY1, h));
         updateTrack(o, det, nowMs);
 
-        applyPaper(o, paperCnt, rowPaper, rowWarm, w, h);
+        // ③ 过场检测：条是否还活着由「本帧是否定出条带」直接给出，不用绝对行位置。
+        applyPaper(o, paperCnt, rowPaper, w, h, rrun != null);
 
         if (o.paper == PaperSignal.PAPER_VISIBLE || o.hold) {
             o.hold = true;
@@ -203,19 +220,13 @@ public final class RoiEngine {
             return o;
         }
 
-        int[] rpAll = rowProfile(argb, w, 0, w, 0);
-        int rmaxAll = max(rpAll);
-        int[] rrun = longestRun(where(rpAll, 0.30f * Math.max(1, rmaxAll)), 2);
-        if (rrun == null || rrun[1] - rrun[0] < 0.04f * h) { return degrade(o); }
-        int jy0 = rrun[0], jy1 = rrun[1] + 1;
-        int bandH = jy1 - jy0;
-        lastBandY0 = jy0;
+        if (rrun == null) return degrade(o);
 
         int[] cp = profile(argb, w, h, jy0, jy1, K_WARM, 0, w);
         int cmax = max(cp);
-        if (cmax <= 0) { return degrade(o); }
+        if (cmax <= 0) return degrade(o);
         int[] run = longestRun(where(cp, 0.25f * cmax), 3);
-        if (run == null || run[1] - run[0] < 0.03f * w) { return degrade(o); }
+        if (run == null || run[1] - run[0] + 1 < 3) return degrade(o);
         int a = run[0], bx = run[1];
         int barW = bx - a + 1;
 
@@ -325,8 +336,9 @@ public final class RoiEngine {
             }
         }
 
-        int cy0 = Math.max(Math.min(h - 1, jy1 + 4), (int) (0.745f * h));
-        int cy1 = Math.min(h, (int) (0.95f * h));
+        // 青条窗口从条下沿起算、大小随条高缩放，不再写死 0.745*h / 0.95*h
+        int cy0 = Math.min(h - 1, jy1 + Math.max(2, (int) (0.10f * bandH)));
+        int cy1 = h;
         if (cy1 - cy0 >= 4) {
             int[] cc = profile(argb, w, h, cy0, cy1, K_CYAN, 0, w);
             int cmax2 = max(cc);
@@ -342,29 +354,37 @@ public final class RoiEngine {
     }
 
     /**
-     * 判定线检测：金环 + 环内白锤 + 环下竖线。
-     * 只依赖颜色响应与连通形态，不写死 x 坐标；y1 由调用方按条带位置自适应给出。
-     * 返回 {归一化 x, 置信度}；检测失败返回 {-1, 0}。
+     * 判定线检测：只认金环(isRing) + 环内亮球(isBall)，不再把白色轮廓(isHammer)算进来。
+     * y1 = 本帧条带上沿，由调用方自适应给出；取「最强峰」而非「最长连通段」，
+     * 置信度用 峰/(峰-背景) 的相对突出度，与搜索区高度、裁图留白都无关。
+     * 返回 {归一化 x, 置信度}；无观测返回 {-1, 0}。
      */
     private static float[] detectPointer(int[] argb, int w, int h, int y1) {
         float[] out = new float[]{-1f, 0f};
-        y1 = Math.max(16, Math.min(y1, h));
-        int[] col = new int[w];
+        y1 = Math.max(8, Math.min(y1, h));
+        int[] ringCol = new int[w];
+        int[] ballCol = new int[w];
+        long ringTotal = 0L;
         for (int y = 0; y < y1; ++y) {
             int row = y * w;
             for (int x = 0; x < w; ++x) {
                 int v = argb[row + x];
                 int r = (v >> 16) & 255, g = (v >> 8) & 255, b = v & 255;
                 if (isOverlay(r, g, b)) continue;
-                int s = 0;
-                if (isRing(r, g, b)) s += 2;
-                if (isBall(r, g, b)) s += 1;
-                if (isHammer(r, g, b)) s += 1;
-                if (s > 0) col[x] += s;
+                if (isRing(r, g, b)) { ringCol[x] += 2; ringTotal++; }
+                else if (isBall(r, g, b)) ballCol[x] += 1;
             }
         }
+        // 金环像素密度太低 = 判定线不在裁图内（只框了判定条）或被遮挡。
+        // 用「占搜索区的比例」而不是绝对像素数，换分辨率/换裁图形状都成立；
+        // 此时直接判无观测，绝不拿静态金色装饰或白色轮廓凑一个假位置。
+        if (ringTotal < Math.max(24L, Math.round(0.004f * w * y1))) return out;
+
+        float[] col = new float[w];
+        for (int x = 0; x < w; ++x) col[x] = ringCol[x] + ballCol[x];
         float[] sm = new float[w];
         float pk = 0f;
+        int peakX = 0;
         for (int x = 0; x < w; ++x) {
             float s = 0f; int n = 0;
             for (int k = -2; k <= 2; ++k) {
@@ -372,10 +392,12 @@ public final class RoiEngine {
                 if (j >= 0 && j < w) { s += col[j]; n++; }
             }
             sm[x] = s / n;
-            if (sm[x] > pk) pk = sm[x];
+            if (sm[x] > pk) { pk = sm[x]; peakX = x; }
         }
         if (pk < 2f) return out;
 
+        // 取 >= 0.25*pk 的最长连通段。真机若有静态金色装饰形成次峰，
+        // 它通常是另一座孤岛；取最长段比取最高峰更稳（最长段几乎总是金环+竖线）。
         float thr = Math.max(2f, 0.25f * pk);
         int gap = Math.max(2, (int) (0.006f * w));
         int bs = -1, be = -1, cs = -1, ce = -1;
@@ -392,14 +414,24 @@ public final class RoiEngine {
         if (cs >= 0 && ce - cs > be - bs) { bs = cs; be = ce; }
         if (bs < 0) return out;
 
+        // 背景 = 段外（含两侧各半段宽缓冲）的最强响应，排除窗口随金环实际宽度走，
+        // 与裁图宽高、上方留白都无关。
+        int margin = Math.max(3, (be - bs) / 2);
+        int ex0 = Math.max(0, bs - margin), ex1 = Math.min(w - 1, be + margin);
+        float bg = 0f;
+        for (int x = 0; x < w; ++x) {
+            if ((x < ex0 || x > ex1) && sm[x] > bg) bg = sm[x];
+        }
+        // 段内必须确有主峰，且主峰明显压制段外次峰；整片亮背景会被这里挡掉。
+        float segPk = 0f;
+        for (int x = bs; x <= be; ++x) if (sm[x] > segPk) segPk = sm[x];
+        if (segPk < 1.10f * bg) return out;
+        float conf = clamp((segPk - bg) / Math.max(1f, segPk), 0f, 1f);
+        if (conf < 0.05f) conf = 0.05f;   // 有效观测的置信度必须 > 0
+
         double wsum = 0.0, xsum = 0.0;
         for (int x = bs; x <= be; ++x) { wsum += sm[x]; xsum += sm[x] * x; }
         float cx = (float) (xsum / Math.max(1e-6, wsum));
-        int segW = be - bs + 1;
-        float conf = clamp(pk / (2.0f * y1), 0f, 1f);
-        if (segW < 0.012f * w || segW > 0.30f * w) conf *= 0.4f;
-        // 正常金环响应 >=0.65；背景弱亮斑约 0.17，低于门槛即视为本帧无观测
-        if (conf < 0.45f) return out;
         out[0] = clamp(cx / w, 0f, 1f);
         out[1] = conf;
         return out;
@@ -450,15 +482,15 @@ public final class RoiEngine {
         return o;
     }
 
+    /** 只用条自身的宽高关系做校验，不再假设条在裁图的哪一行、占多大比例。 */
     private static boolean structureOK(int a, int bx, int jy0, int jy1,
                                        int w, int h, float px) {
         int barW = bx - a + 1;
-
-        boolean solidBand = (jy1 - jy0) >= 0.09f * h || barW >= 0.15f * w;
-        return jy0 >= 0.30f * h
-            && jy1 > jy0 && (jy1 - jy0) >= 0.05f * h && solidBand
-            && barW >= 0.06f * w && barW <= 0.92f * w
-            && px >= 0f;   // 必须本帧真实观测到判定线
+        int bandH = jy1 - jy0;
+        return jy0 >= 0 && jy1 > jy0 && bandH >= 2
+            && barW >= 3 && barW <= w
+            && barW >= bandH          // 判定条是横向的：宽不小于高（相对自身，与裁图形状无关）
+            && px >= 0f;              // 必须本帧真实观测到判定线
     }
 
     /** 只认本帧真实观测位置；leadMs 保留签名兼容，不做任何提前量位置推算。 */
@@ -470,7 +502,7 @@ public final class RoiEngine {
         return r.pointerX >= r.tapX0 && r.pointerX <= r.tapX1;
     }
 
-    private void applyPaper(Result o, int paperCnt, int[] rowPaper, int[] rowWarm, int w, int h) {
+    private void applyPaper(Result o, int paperCnt, int[] rowPaper, int w, int h, boolean barAlive) {
         float ratio = (float) paperCnt / (w * h);
         o.paperRatio = ratio;
 
@@ -495,11 +527,7 @@ public final class RoiEngine {
         }
         int minRows = Math.max(PAPER_MIN_ROWS, Math.round(PAPER_ROWS_FRAC * h));
 
-        int[] wi = where(rowWarm, Math.max(1, Math.round(0.12f * w)));
-        int[] wr = longestRun(wi, 2);
-        boolean barAlive = wr != null
-            && (wr[1] - wr[0] + 1) >= 2
-            && (wr[0] + wr[1]) / 2f >= 0.40f * h;
+        // barAlive 由调用方按「本帧是否定出条带」给出，不再用条带中心的绝对行位置判断
         boolean hit = len >= minRows && band >= PAPER_BAND_T && !barAlive;
 
         if (hit == paperVisible) {
@@ -682,8 +710,17 @@ public final class RoiEngine {
 
     public static float measureBarNominal(int[] argb, int w, int h) {
         if (argb == null || argb.length < w * h || w < 8 || h < 8) return 0f;
-        int y0 = Math.max(0, (int) (0.745f * h));
-        int y1 = Math.min(h, (int) (0.95f * h));
+        // 先按暖色行剖面定出条带，青条只从条下沿往下找，不写死 0.745*h / 0.95*h
+        int[] rp = rowProfile(argb, w, 0, w, 0);
+        int rm = max(rp);
+        int y0 = 0, y1 = h;
+        if (rm > 0) {
+            int[] rr = longestRun(where(rp, 0.30f * rm), 2);
+            if (rr != null) {
+                int bh = rr[1] - rr[0] + 1;
+                y0 = Math.min(h - 1, rr[1] + 1 + Math.max(2, bh / 5));
+            }
+        }
         if (y1 - y0 < 4) return 0f;
         int[] p = profile(argb, w, h, y0, y1, K_CYAN, 0, w);
         int m = max(p);
