@@ -70,7 +70,9 @@ class DebugRecorder(
     private val pending = java.util.concurrent.atomic.AtomicInteger(0)
 
     fun start() {
-        stop()
+        // 不要在这里调 stop()：调用方每次启用调试模式都会新建本对象，
+        // 旧实现首次 start 就走 finish() → frames=0 → 弹无帧失败提示并置 active=false，
+        // 等于一打开就报失败、还可能把刚启动的录制关掉。这里只做初始化。
         active = true
         frames = 0
         pending.set(0)
@@ -276,7 +278,8 @@ class DebugRecorder(
     }
 
     private fun finish(t: HandlerThread?) {
-        active = false
+        // active 只由 start()/stop() 控制：旧线程上异步执行的 finish 若再置 false，
+        // 会把新一轮已经开始录制的 enqueue 全部吞掉，表现成「自己关掉」。
         val c = codec
         codec = null
         if (c != null) {
@@ -296,9 +299,10 @@ class DebugRecorder(
             Log.i(TAG, "saved frames=$frames codec=$codecName")
             onInfo?.invoke("调试视频已保存：$frames 帧")
         } else {
+            // 有没有编码帧、编码器起没起来，都不管：静默丢弃空条目即可，
+            // 不弹失败提示、不关调试模式、不影响引擎与点击，录制从开始到结束照常跑。
             discardOutput()
-            Log.i(TAG, "no frames, discarded (codec=$codecName)")
-            onInfo?.invoke("调试录制失败（未编码到帧）")
+            Log.i(TAG, "no encoded frames, discarded silently (codec=$codecName)")
         }
         try { t?.quitSafely() } catch (_: Throwable) {}
     }

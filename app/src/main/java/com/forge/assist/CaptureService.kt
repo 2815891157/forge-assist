@@ -369,9 +369,9 @@ class CaptureService : Service() {
         templateTest = getSharedPreferences(PREF_NAME, MODE_PRIVATE).getBoolean("templateTest", false)
         if (templateTest) toast("测试：改用模板匹配引擎")
         if (debugMode) {
+            // 调试模式只管从开始录到结束：开时不弹任何提示，也不因编码帧有无而干预。
             stopRecorder()
             debugRec = DebugRecorder(this) { msg -> mainHandler.post { toast(msg) } }.also { it.start() }
-            toast("调试模式：录制喂给引擎的画面")
         }
         updatePanel()
         setStatus(if (debugMode) "启动中…（调试录制）" else "启动中…")
@@ -496,6 +496,8 @@ class CaptureService : Service() {
         inFlight.set(false)
         captureHandler.post { releaseCapture() }
         removeDrawOverlayNow()
+        // 系统收回截图权限也算「结束」：把已经录到的帧正常收尾保存，别留 pending 空文件。
+        stopRecorder()
         releaseProjection()
         ensureControlForeground()
         setStatus("截图权限被系统收回，请重新开始", true)
