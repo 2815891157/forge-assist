@@ -54,8 +54,6 @@ class CaptureService : Service() {
         @Volatile var pendingRc: Int = -1
         @Volatile var pendingData: Intent? = null
         @Volatile var EXCLUDE_FROM_CAPTURE = true
-        /** 测试开关：开启后只跑模板匹配，匹配成功就点，不走主引擎。 */
-        @Volatile var templateTest = false
         /** 唯一坐标基准：物理屏像素。框选/裁图/绘制/点击全部换算到它，
          *  不再依赖任何 View 实测宽，也不假设各窗口宽度恰好相等。 */
         @Volatile var physW = 0
@@ -165,7 +163,6 @@ class CaptureService : Service() {
     // 框选引擎：只吃用户框内像素。roi/cross 全部归一化，十字中心即点击点。
     private var barNominal = 0.52f
     private var engine = RoiEngine(barNominal)
-    private val templateEngine = TemplateEngine()
     private var roi = floatArrayOf(0.30f, 0.32f, 0.70f, 0.62f)
     private var cross = floatArrayOf(0.50f, 0.86f)
     @Volatile private var boxEditing = false
@@ -445,8 +442,6 @@ class CaptureService : Service() {
         running = true
         runStartMs = SystemClock.elapsedRealtime()
         debugMode = getSharedPreferences(PREF_NAME, MODE_PRIVATE).getBoolean("debugMode", false)
-        templateTest = getSharedPreferences(PREF_NAME, MODE_PRIVATE).getBoolean("templateTest", false)
-        if (templateTest) toast("测试：改用模板匹配引擎")
         if (debugMode) {
             // 调试模式只管从开始录到结束：开时不弹任何提示，也不因编码帧有无而干预。
             stopRecorder()
@@ -688,21 +683,6 @@ class CaptureService : Service() {
         if (running) { showResult(r); maybeUpdateFrameStatus(r) }
     }
 
-    /** 运行中切「测试」：清掉模板上升沿状态，保证切过去后第一次匹配就能点。 */
-    fun onTemplateSwitch(on: Boolean) {
-        templateTest = on
-        templateEngine.reset()
-        mainHandler.post { refreshDraw() }
-    }
-
-    /** 开关切换时让绘制层重画一次（测试模式的说明文字/主模式的色块要跟着换）。 */
-    fun refreshDraw() {
-        mainHandler.post {
-            serviceDraw?.invalidate()
-            TapService.instance?.invalidateDraw()
-        }
-    }
-
     /** 只把用户框内的像素交给引擎。roi 是相对物理屏归一化的，
      *  buffer 是物理屏的等比缩放，因此 roi*bufferW 就是正确的 buffer 像素坐标。
      *  框选层、绘制层、点击一律用 physW/physH，全链路只有一个基准。 */
@@ -736,13 +716,6 @@ class CaptureService : Service() {
             if (debugMode && c.data.isNotEmpty()) {
                 debugRec?.enqueue(c.data, c.w, c.h, (now - runStartMs) * 1000L)
             }
-            if (templateTest) {
-                // 测试模式只做一件事：模板匹配成功（上升沿）就发一次点击。
-                // 不调主引擎、不算判定线、不调 shouldTap。
-                if (templateEngine.match(c.data, c.w, c.h)) requestTapAtCross()
-                // 不构造 Result、不进主绘制链路：绘制层自己读 templateTest 画一行说明。
-                return
-            }
             val r = engine.feed(c.data, c.w, c.h, now)
             // 只画最新一帧：普通 post 会在主线程忙时堆积多个旧 Runnable。
             // 不做任何位置推算，只保证队列里最多一个、且它读的是最新结果。
@@ -773,8 +746,7 @@ class CaptureService : Service() {
             excludeOk -> " [已排除捕获]"
             else -> " [未排除捕获→已避让]"
         }
-        val tag = (if (templateTest)
-            " [模板测试 相似 " + String.format("%.2f", templateEngine.lastBest) + "]" else "") + excl
+        val tag = excl
         // 刘海/挖孔诊断：屏=物理屏、窗=全屏 overlay 实测尺寸、原点=窗口在物理屏上的偏移。
         // 横屏若出现「原点 90/0」或「窗 2310x1080 屏 2400x1080」，就是安全区平移被识别到。
         val geom = " 屏${physW}x${physH} 窗${originVw}x${originVh} 原点${originX}/${originY} 刘海${cutoutX}/${cutoutY}"
@@ -911,7 +883,6 @@ class CaptureService : Service() {
             removeBoxEditor()
             saveRoiPrefs()
             engine.reset()
-            templateEngine.reset()
             applyDrawVisibility()
             setStatus("框位已保存，识别恢复")
         }

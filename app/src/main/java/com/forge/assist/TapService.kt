@@ -101,10 +101,6 @@ class TapService : AccessibilityService() {
         }
     }
 
-    fun invalidateDraw() {
-        runOnMain { drawView?.invalidate() }
-    }
-
     fun hideDraw() {
         runOnMain { hideDrawInternal() }
     }

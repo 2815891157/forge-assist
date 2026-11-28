@@ -70,11 +70,6 @@ class RoiDrawOverlay(context: Context) : View(context) {
         val bx0 = sx(0f); val by0 = sy(0f)
         val bx1 = sx(1f); val by1 = sy(1f)
         canvas.drawRect(bx0, by0, bx1, by1, roiPaint)
-        // 测试模式：只画框 + 一行说明。不碰 Result（可能为空），不画色块/判定线。
-        if (CaptureService.templateTest) {
-            hint(canvas, "模板测试：匹配成功即点击", by0, by1)
-            return
-        }
         val r = result
         if (r == null) {
             hint(canvas, "等待首帧…")

@@ -22,11 +22,9 @@ import android.widget.Toast
 class MainActivity : Activity() {
     private lateinit var statusText: TextView
     private lateinit var swDebug: Switch
-    private lateinit var swTest: Switch
 
     private val prefName = CaptureService.PREF_NAME
     private val prefDebug = "debugMode"
-    private val prefTest = "templateTest"
 
     private val isDebugOn: Boolean
         get() = getSharedPreferences(prefName, MODE_PRIVATE).getBoolean(prefDebug, false)
@@ -65,16 +63,6 @@ class MainActivity : Activity() {
             textSize = 12f
             setPadding(0, 6, 0, 10)
         }
-        swTest = Switch(this).apply {
-            text = "测试：模板匹配成功即点击（可单独开启）"
-            textSize = 16f
-            isChecked = getSharedPreferences(prefName, MODE_PRIVATE).getBoolean(prefTest, false)
-        }
-        val testHint = TextView(this).apply {
-            text = "开启后不走判定引擎：只把框内画面与上传的判定条特写做模板匹配，匹配成功就点一次。与调试模式互不依赖。"
-            textSize = 12f
-            setPadding(0, 6, 0, 10)
-        }
         val btnA11y = Button(this).apply { text = "1. 开启无障碍权限" }
         val btnOverlay = Button(this).apply { text = "2. 开启悬浮窗权限" }
         val btnStart = Button(this).apply { text = "启动" }
@@ -87,8 +75,6 @@ class MainActivity : Activity() {
         root.addView(statusText)
         root.addView(swDebug, lp())
         root.addView(dbgHint)
-        root.addView(swTest, lp())
-        root.addView(testHint)
         root.addView(btnA11y, lp())
         root.addView(btnOverlay, lp())
         root.addView(btnStart, lp())
@@ -96,12 +82,6 @@ class MainActivity : Activity() {
 
         swDebug.setOnCheckedChangeListener { _, checked ->
             getSharedPreferences(prefName, MODE_PRIVATE).edit().putBoolean(prefDebug, checked).apply()
-        }
-        swTest.setOnCheckedChangeListener { _, checked ->
-            getSharedPreferences(prefName, MODE_PRIVATE).edit().putBoolean(prefTest, checked).apply()
-            CaptureService.templateTest = checked
-            // 运行中切换要清上升沿状态，否则一直匹配的画面切过去不会点第一次。
-            CaptureService.instance?.onTemplateSwitch(checked)
         }
         btnA11y.setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         btnOverlay.setOnClickListener {
@@ -150,7 +130,6 @@ class MainActivity : Activity() {
             "无障碍权限：${if (a11y) "已开启" else "未开启"}\n" +
             "悬浮窗权限：${if (ov) "已开启" else "未开启"}\n" +
             "调试模式：${if (isDebugOn) "开（录喂给引擎的画面）" else "关"}\n" +
-            "测试：${if (getSharedPreferences(prefName, MODE_PRIVATE).getBoolean(prefTest, false)) "开（匹配即点击）" else "关"}\n" +
             "通知权限：${if (Build.VERSION.SDK_INT < 33 || granted(android.Manifest.permission.POST_NOTIFICATIONS)) "已开启" else "未开启"}\n" +
             "截图权限：点击悬浮球播放后授权"
     }
