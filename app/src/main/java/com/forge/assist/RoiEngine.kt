@@ -459,7 +459,7 @@ class RoiEngine(private val nominal: Float = 0.52f) {
             }
             rows++
         }
-        if (rows > 0) for (x in 0 until w) colF[x] /= rows
+        if (rows > 0) for (x in 0 until w) colF[x] = colF[x] / rows.toFloat()
         val baseLum = medianRange(colF, (w * 0.08f).toInt(), (w * 0.92f).toInt())
         for (x in 0 until w) {
             var e = colF[x] - baseLum
