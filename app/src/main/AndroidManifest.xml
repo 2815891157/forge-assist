@@ -15,12 +15,18 @@
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.ForgeAssist">
+        <!-- 华为/EMUI「应用顶扩显示」：声明后系统不再对本应用窗口做
+             竖屏下移、横屏右移的特殊处理（刘海屏横屏左偏的根因）。 -->
+        <meta-data
+            android:name="android.notch_support"
+            android:value="true" />
         <property
             android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
             android:value="floating_control_ball_and_drawing_overlay" />
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:windowLayoutInDisplayCutoutMode="shortEdges"
             android:configChanges="orientation|screenSize|keyboardHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

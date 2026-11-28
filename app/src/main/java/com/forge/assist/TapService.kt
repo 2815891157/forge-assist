@@ -48,6 +48,7 @@ class TapService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var drawView: RoiDrawOverlay? = null
     private var drawWm: WindowManager? = null
+    private var drawParams: WindowManager.LayoutParams? = null
     private var gestureWarned = false
 
     override fun onServiceConnected() {
@@ -125,22 +126,49 @@ class TapService : AccessibilityService() {
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+            // 刘海/挖孔：TYPE_ACCESSIBILITY_OVERLAY 同样会被系统避开 cutout（横屏右移），
+            // 必须显式钉成物理屏尺寸 + 原点(0,0) + cutout 模式，不能依赖 MATCH_PARENT。
+            val pw = CaptureService.physW
+            val ph = CaptureService.physH
             val lp = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
+                if (pw > 0) pw else WindowManager.LayoutParams.MATCH_PARENT,
+                if (ph > 0) ph else WindowManager.LayoutParams.MATCH_PARENT,
                 // TYPE_ACCESSIBILITY_OVERLAY：不需要悬浮窗权限，且默认在应用层之上
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 flags,
                 android.graphics.PixelFormat.TRANSLUCENT
             )
+            lp.gravity = android.view.Gravity.TOP or android.view.Gravity.START
+            lp.x = 0; lp.y = 0
+            CaptureService.applyCutoutMode(lp)
             // 同 CaptureService：窗口 alpha 必须为 1，否则纯色调试线被混色后无法从裁图扣除。
             CaptureService.excludeFromCapture(lp)
             wm.addView(view, lp)
             drawWm = wm
             drawView = view
+            drawParams = lp
         } catch (t: Throwable) {
             Log.w(TAG, "showDraw failed", t)
             hideDrawInternal()
+        }
+    }
+
+    /** 横竖屏切换后由 CaptureService 调用：把已挂载的绘制层重新钉到新的物理尺寸。 */
+    fun refreshDrawGeometry(w: Int, h: Int) {
+        runOnMain {
+            val lp = drawParams ?: return@runOnMain
+            val v = drawView ?: return@runOnMain
+            val wm = drawWm ?: return@runOnMain
+            try {
+                lp.width = w; lp.height = h
+                lp.gravity = android.view.Gravity.TOP or android.view.Gravity.START
+                lp.x = 0; lp.y = 0
+                CaptureService.applyCutoutMode(lp)
+                wm.updateViewLayout(v, lp)
+                v.invalidate()
+            } catch (t: Throwable) {
+                Log.w(TAG, "refreshDrawGeometry failed", t)
+            }
         }
     }
 
@@ -149,6 +177,7 @@ class TapService : AccessibilityService() {
         val wm = drawWm
         drawView = null
         drawWm = null
+        drawParams = null
         if (v != null && wm != null) {
             try {
                 wm.removeViewImmediate(v)

@@ -55,11 +55,7 @@ class RoiDrawOverlay(context: Context) : View(context) {
     /** 全链路唯一基准 = 物理屏绝对像素。roi 乘 physW/physH 后，还要减掉本窗口在
      *  屏幕上的偏移（TYPE_ACCESSIBILITY_OVERLAY 与框选层的窗口位置可能不同），
      *  才能画到 View 的局部坐标系里。绝不乘 View.width —— 它会随系统栏/OEM 策略变化。 */
-    private fun screenOff(): IntArray {
-        val l = IntArray(2)
-        try { getLocationOnScreen(l) } catch (_: Throwable) {}
-        return l
-    }
+    private fun screenOff(): IntArray = CaptureService.resolveOrigin(this)
     private fun sx(n: Float): Float {
         val pw = CaptureService.physW.takeIf { it > 0 } ?: width
         return (roi[0] + n * (roi[2] - roi[0])) * pw - screenOff()[0]

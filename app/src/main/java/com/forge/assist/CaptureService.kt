@@ -26,6 +26,7 @@ import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
 import java.util.concurrent.atomic.AtomicBoolean
@@ -59,6 +60,67 @@ class CaptureService : Service() {
          *  不再依赖任何 View 实测宽，也不假设各窗口宽度恰好相等。 */
         @Volatile var physW = 0
         @Volatile var physH = 0
+        /** 全屏 overlay 窗口在物理屏上的原点偏移（刘海/挖孔安全区平移）。
+         *  状态行会显示它，真机一眼可核对。 */
+        @Volatile var originX = 0
+        @Volatile var originY = 0
+        @Volatile var originVw = 0
+        @Volatile var originVh = 0
+        @Volatile var cutoutX = 0
+        @Volatile var cutoutY = 0
+
+        /** 刘海屏：overlay 窗口默认会被系统避开 cutout，横屏表现为整体右移
+         *  （华为「应用顶扩显示」关闭时尤其明显），竖屏表现为下移。
+         *  API30+ 用 ALWAYS，28/29 用 SHORT_EDGES 主动声明延伸到耳朵区。 */
+        fun applyCutoutMode(lp: WindowManager.LayoutParams) {
+            if (Build.VERSION.SDK_INT >= 30) {
+                lp.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= 28) {
+                lp.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+
+        /** 求「本 View 左上角在物理屏上的坐标」。
+         *  不单独信 getLocationOnScreen()（官方明确：刘海/letterbox 下窗口原点≠屏幕原点，
+         *  且部分 ROM 的屏幕坐标系本身以安全区为原点）。组合三种信息：
+         *   ① 屏幕系与窗口系之差 = 窗口被整体平移的量（两者作用于同一 View，可靠）；
+         *   ② 窗口宽高与 physW/physH 之差 = 被裁到安全区的量；
+         *   ③ DisplayCutout 的 safeInsetLeft/Top（横屏左 / 竖屏上，旋转时系统自动互换）。
+         *  最终 offX/offY 同时写回诊断字段，状态行可见。 */
+        fun resolveOrigin(v: View): IntArray {
+            val pw = physW; val ph = physH
+            val vw = v.width; val vh = v.height
+            var ox = 0; var oy = 0
+            var cx = 0; var cy = 0
+            if (pw > 0 && ph > 0) {
+                if (Build.VERSION.SDK_INT >= 28) {
+                    try {
+                        val dc = v.rootWindowInsets?.displayCutout
+                        if (dc != null) { cx = dc.safeInsetLeft; cy = dc.safeInsetTop }
+                    } catch (_: Throwable) {}
+                }
+                val ls = IntArray(2); val lw = IntArray(2)
+                try { v.getLocationOnScreen(ls) } catch (_: Throwable) {}
+                try { v.getLocationInWindow(lw) } catch (_: Throwable) {}
+                val dx = ls[0] - lw[0]
+                val dy = ls[1] - lw[1]
+                when {
+                    dx != 0 || dy != 0 -> { ox = dx; oy = dy }
+                    vw > 0 && vh > 0 && (vw < pw - 1 || vh < ph - 1) -> {
+                        ox = cx; oy = cy
+                        if (ox == 0 && oy == 0) {
+                            // 低版本厂商私有刘海：用尺寸差兜底（只可能是左/上）
+                            ox = Math.max(0, pw - vw); oy = Math.max(0, ph - vh)
+                        }
+                    }
+                }
+            }
+            originX = ox; originY = oy; originVw = vw; originVh = vh
+            cutoutX = cx; cutoutY = cy
+            return intArrayOf(ox, oy)
+        }
 
         /** 每个叠加窗口都必须在 addView 之前单独排除捕获：MediaProjection 拿到的是
          *  SurfaceFlinger 合成后的帧，没有图层元数据，事后按颜色擦除只是补救、不是隔离。
@@ -256,6 +318,20 @@ class CaptureService : Service() {
 
     // ================= 控制栏 =================
 
+    /** 全屏 overlay 一律显式钉死为「物理屏尺寸 + 原点 (0,0)」。
+     *  MATCH_PARENT 会被 ROM 按安全区解释（刘海横屏右移），正是偏移来源。 */
+    private fun fullW() = screenW.takeIf { it > 0 } ?: physW.takeIf { it > 0 }
+        ?: WindowManager.LayoutParams.MATCH_PARENT
+    private fun fullH() = screenH.takeIf { it > 0 } ?: physH.takeIf { it > 0 }
+        ?: WindowManager.LayoutParams.MATCH_PARENT
+
+    private fun applyFullScreenGeometry(lp: WindowManager.LayoutParams) {
+        lp.width = fullW(); lp.height = fullH()
+        lp.gravity = Gravity.TOP or Gravity.START
+        lp.x = 0; lp.y = 0
+        applyCutoutMode(lp)
+    }
+
     private fun addPanel() {
         if (panel != null) return
         try {
@@ -278,6 +354,9 @@ class CaptureService : Service() {
             lp.gravity = Gravity.TOP or Gravity.START
             lp.x = dp(12)
             lp.y = dp(100)
+            // 控制栏不是全屏窗口，但同样要声明 cutout 模式，否则横屏被系统右移后
+            // parkPanelOutsideRoi 的物理坐标计算也会跟着错。
+            applyCutoutMode(lp)
             // 控制栏此前是唯一没排除捕获的常驻悬浮窗：白字/深灰底/圆形按钮混进 ROI
             // 顶部后被 isHammer 当成「白锤」亮源，和真小球抢列投影，表现就是判定线
             // 在左右两端来回闪、只有走到中间才偶尔跟上。
@@ -696,9 +775,12 @@ class CaptureService : Service() {
         }
         val tag = (if (templateTest)
             " [模板测试 相似 " + String.format("%.2f", templateEngine.lastBest) + "]" else "") + excl
+        // 刘海/挖孔诊断：屏=物理屏、窗=全屏 overlay 实测尺寸、原点=窗口在物理屏上的偏移。
+        // 横屏若出现「原点 90/0」或「窗 2310x1080 屏 2400x1080」，就是安全区平移被识别到。
+        val geom = " 屏${physW}x${physH} 窗${originVw}x${originVh} 原点${originX}/${originY} 刘海${cutoutX}/${cutoutY}"
         val msg = if (debugMode && cr != null)
-            "$base$tag  屏${physW}x${physH} 裁[${cr[0]},${cr[1]}~${cr[2]},${cr[3]}]/${cr[4]}x${cr[5]}"
-        else base + tag
+            "$base$tag$geom 裁[${cr[0]},${cr[1]}~${cr[2]},${cr[3]}]/${cr[4]}x${cr[5]}"
+        else base + tag + geom
         if (msg != lastFrameStatus) { lastFrameStatus = msg; statusText = msg; panel?.setStatus(msg) }
     }
 
@@ -846,8 +928,7 @@ class CaptureService : Service() {
                 onRequestFinish = { if (boxEditing) toggleBox() },
             ).apply { roi = this@CaptureService.roi.copyOf(); cross = this@CaptureService.cross.copyOf() }
             val lp = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
+                fullW(), fullH(),
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -855,7 +936,7 @@ class CaptureService : Service() {
                     WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT
             )
-            lp.gravity = Gravity.TOP or Gravity.START
+            applyFullScreenGeometry(lp)
             excludeFromCapture(lp)
             w.addView(v, lp)
             editorView = v; editorParams = lp
@@ -915,14 +996,13 @@ class CaptureService : Service() {
                 roi = this@CaptureService.roi.copyOf()
             }
             val lp = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
+                fullW(), fullH(),
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT
             )
-            lp.gravity = Gravity.TOP or Gravity.START
+            applyFullScreenGeometry(lp)
             // 绝对不能设窗口 alpha：0.79 会把所有"纯色调试线"混成非纯色，
             // 引擎 isOverlay / scrubDebugColors 全部扣不掉，自己画的线被抓回裁图喂引擎。
             // View 背景是透明的，不画背景的地方本来就不遮挡画面，alpha 保持 1 是安全的。
@@ -970,9 +1050,28 @@ class CaptureService : Service() {
     private fun onConfigChanged() {
         mainHandler.post {
             refreshMetrics()
+            // 横竖屏切换后 cutout 的 safeInsetLeft/Top 会互换、物理宽高也会变，
+            // 已挂载的 overlay 必须重新钉到新的物理尺寸，否则又用上一朝向的窗口 → 左偏。
+            refreshOverlayGeometry()
             val p = projection
             if (running && p != null) captureHandler.post { releaseCapture(); if (running) doStartCapture(p) }
+            parkPanelOutsideRoi()
         }
+    }
+
+    private fun refreshOverlayGeometry() {
+        val w = wm ?: return
+        val pairs = arrayOf<Pair<WindowManager.LayoutParams?, View?>>(
+            editorParams to editorView, serviceDrawParams to serviceDraw)
+        for ((lp, v) in pairs) {
+            if (lp == null || v == null) continue
+            try {
+                applyFullScreenGeometry(lp)
+                w.updateViewLayout(v, lp)
+                v.invalidate()
+            } catch (t: Throwable) { Log.w(TAG, "refresh overlay geometry failed", t) }
+        }
+        TapService.instance?.refreshDrawGeometry(fullW(), fullH())
     }
 
     @Suppress("DEPRECATION")

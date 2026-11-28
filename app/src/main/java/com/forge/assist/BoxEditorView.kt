@@ -107,12 +107,10 @@ class BoxEditorView(
      *  cropRoi 裁出来的窗口左移 —— 右边丢失、左边多余，而框选时看着完全跟手。 */
     private fun baseW(): Float = (CaptureService.physW.takeIf { it > 0 } ?: width).toFloat()
     private fun baseH(): Float = (CaptureService.physH.takeIf { it > 0 } ?: height).toFloat()
-    /** 本窗口左上角在物理屏上的位置：把 View 局部坐标换算成物理屏绝对坐标。 */
-    private fun screenOff(): IntArray {
-        val l = IntArray(2)
-        try { getLocationOnScreen(l) } catch (_: Throwable) {}
-        return l
-    }
+    /** 本窗口左上角在物理屏上的位置。
+     *  刘海/挖孔横屏下系统会做「右移」特殊处理，getLocationOnScreen() 单值不可靠，
+     *  统一走 CaptureService.resolveOrigin()（屏幕系−窗口系 + cutout 安全区兜底）。 */
+    private fun screenOff(): IntArray = CaptureService.resolveOrigin(this)
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
