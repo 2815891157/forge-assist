@@ -1,5 +1,7 @@
 # forge-assist
 
+项目主页与更新: https://space.bilibili.com/3546651914406849
+
 蛋仔派对锻造小游戏 Android 屏幕识别实验项目。
 
 通过 MediaProjection 本地取帧,在用户框选的 ROI 内定位判定条与橙色判定区,
