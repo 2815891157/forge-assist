@@ -1,5 +1,7 @@
 # forge-assist
 
+作者: [MC-AI-Bot](https://space.bilibili.com/3546651914406849)
+
 [![Bilibili](https://img.shields.io/badge/Bilibili-Home-FE7398?logo=bilibili&logoColor=white)](https://space.bilibili.com/3546651914406849)
 
 项目主页与更新: [B 站主页](https://space.bilibili.com/3546651914406849)
