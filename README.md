@@ -2,6 +2,8 @@
 
 作者: [有兽焉_辟邪本尊](https://space.bilibili.com/3546651914406849)
 
+[点击下载](https://github.com/BixieHimself/forge-assist/releases/download/debug-latest/forge-assist-debug.apk)
+
 [![Bilibili](https://img.shields.io/badge/Bilibili-Home-FE7398?logo=bilibili&logoColor=white)](https://space.bilibili.com/3546651914406849)
 
 项目主页与更新: [B 站主页](https://space.bilibili.com/3546651914406849)
